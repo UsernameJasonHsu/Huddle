@@ -1,0 +1,11 @@
+Huddle
+Copyright 2026 UsernameJasonHsu
+
+This product includes software developed by UsernameJasonHsu
+(https://github.com/UsernameJasonHsu/Huddle).
+
+Third-party content:
+- Superpowers skills under .claude/skills/ (MIT), see
+  .claude/skills/superpowers-vendored.md
+- three.js in obsidian/huddle-office/three.lib.js (MIT), licence text at
+  the end of that file

@@ -107,6 +107,16 @@ Invoke-Pester -Path tests
   那是使用者自己團隊的範本，這裡沒有附；沒有它時這兩個步驟會停下來問你。Reviewer 與 Security 也會用到
   `agent-skills` plugin 的技能。
 
+## 授權
+
+[Apache License 2.0](LICENSE)。你可以自由使用、修改和再散布，包含商業用途，條件是：
+
+- 再散布時保留 `LICENSE` 和 `NOTICE` 兩個檔案，也就是註明來源是這個專案
+  （<https://github.com/UsernameJasonHsu/Huddle>）。
+- 修改過的檔案要註明有改動。
+
+本專案不附任何擔保，使用後果自行負責。
+
 ## 第三方內容
 
 - `.claude/skills/` 裡的四個技能來自 Superpowers（MIT），來源與授權全文在
