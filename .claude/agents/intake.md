@@ -78,7 +78,12 @@ issue 記載的版本、tag、commit 或日期，或「issue 未記載」。有�
 - `路徑`：一句理由
 
 ## 風險標記
-有涉及的才列：登入驗證、權限、個資、檔案上傳、對外寄信或通知、金流、資料刪除、正式環境設定。每項附一句原因。都沒有就寫「無」。有標記時，Security 會在計畫階段先介入。
+有涉及的才列：登入驗證、權限、個資、檔案上傳、對外寄信或通知、金流、資料刪除、正式環境設定、外部系統或格式。每項附一句原因。都沒有就寫「無」。有標記時，Security 會在計畫階段先介入。
+
+「外部系統或格式」：這張單要讀或操作 repo 以外的東西（別人的網頁、第三方匯出的檔案或報表、外部 API 的回應）時列出，寫法固定：
+`- 外部系統或格式：<是什麼>；真實樣本：<repo 裡的路徑，在 baseCommit 上確認存在｜issue 附件（檔名）｜沒有>`
+- 樣本指的是從那個系統實際取得的檔案、頁面快照或回應；測試裡手寫的合成資料不算。用 `git -C <repoPath> ls-tree -r --name-only <baseCommit>` 找，找不到就寫「沒有」，不要猜。
+- 寫「沒有」時，在「待釐清問題」加一題「能否提供 <是什麼> 的真實樣本（去掉識別資訊）」，誰知道答案填「我可能知道答案」，是否阻擋開工填「否」：計畫可以先照推測寫，但使用者要在 G1 看到這件事。
 
 ## 待釐清問題
 每題一個小標：
@@ -113,6 +118,7 @@ issue 記載的版本、tag、commit 或日期，或「issue 未記載」。有�
 - `baseBranch`：用 `git -C <repoPath> symbolic-ref refs/remotes/origin/HEAD` 查。
 - `commands.build`、`commands.test`：只採用 README、建置檔（例如 `package.json`、`*.csproj`、`Makefile`）、CI 設定（`.gitlab-ci.yml`）裡明確寫出的指令，在 `evidence` 寫上檔案與行號。找不到就填 `null`。
 - 這只是草稿，要等使用者在 G1 核准後才會寫進 `config/office.json`。
+- 必須是合法的 JSON：Windows 路徑的每個反斜線都要寫成 `\\`（例如 `"C:\\Users\\me\\repo"`，不是 `"C:\Users\me\repo"`）。`intake-complete.ps1` 會用和 G1 相同的規則檢查這個檔案（JSON 能否解析、`match`、`repoPath`、`baseBranch`、`commands`），不合法時這次 Intake 算 blocked。
 
 ## 回傳
 

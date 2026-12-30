@@ -61,6 +61,8 @@ function ConvertFrom-MrRef([string]$Ref, [string]$DefaultProject) {
 #                    PLANNED with a decision pending              -> pending-decision
 #   -Mode brief    /huddle-tick: like take, but never plans: BRIEFED -> briefed, anything else -> none
 #   -Mode rebrief  run Intake again for BRIEFED, PLANNED, or BLOCKED from one of those
+# An abandoned work item (Stop-OfficeWorkItem) returns action none in every mode, with reason and
+# message saying when it was abandoned; its issue is not read.
 # Errors come back as ok = false; retryable = false when trying again cannot help
 # (bad reference, closed issue, wrong state).
 function Invoke-HuddleTakePrep {
@@ -78,6 +80,30 @@ function Invoke-HuddleTakePrep {
     try {
         $target = ConvertFrom-OfficeWorkItemRef -Ref $Ref -AssignedReferences @($SortedItems | ForEach-Object Reference)
         $reference = "$($target.ProjectPath)#$($target.Iid)"
+
+        # An abandoned work item (abandon.ps1) is finished: not briefed, planned or raised to G1 again.
+        # Checked before the issue read, since its issue is usually closed.
+        $knownId = Get-OfficeWorkItemId -ProjectPath $target.ProjectPath -Iid $target.Iid
+        if (Test-Path -LiteralPath (Join-Path $OfficeRoot 'work' $knownId 'status.json')) {
+            $known = Get-OfficeWorkItem -OfficeRoot $OfficeRoot -Id $knownId
+            if ($known['abandonedAt']) {
+                $why = "$reference was abandoned at $($known['abandonedAt']) (scripts/abandon.ps1); nothing was started."
+                return [ordered]@{
+                    ok          = $true
+                    action      = 'none'
+                    mode        = $Mode
+                    reason      = $why
+                    id          = $known.id
+                    state       = $known.state
+                    project     = $target.ProjectPath
+                    iid         = $target.Iid
+                    title       = $known.title
+                    webUrl      = $known.webUrl
+                    abandonedAt = $known['abandonedAt']
+                    message     = $why
+                }
+            }
+        }
 
         $retryable = $true
         $issueApi = Get-IssueApi $target.ProjectPath $target.Iid
@@ -158,6 +184,9 @@ function Invoke-HuddleTakePrep {
         $repo = $null
         $replyFile = $null
         $prof = $null
+        # SPEC §3.13: only the Builder's plan reads the review baseline here. Read before anything is
+        # fetched or recorded, so a configured but missing file stops the step with nothing changed.
+        $baseline = if ($plan) { Get-OfficeReviewBaseline -Config $OfficeConfig } else { $null }
         if ($runnable -or $plan) {
             $agent = if ($plan) { 'builder' } else { 'intake' }
             $retryable = $true
@@ -219,6 +248,7 @@ function Invoke-HuddleTakePrep {
             planPath       = Join-Path $workDir 'plan.md'
             planNeedsReview = [bool]$item['planNeedsReview']
             profile        = $prof
+            reviewBaseline = $baseline
             pendingDecision = $item.pendingDecision
             g1             = $g1
         }
@@ -230,17 +260,34 @@ function Invoke-HuddleTakePrep {
 
 # One /huddle-tick pass, without any agent work. Returns:
 #   inbox    one row per inbox file: queued (Intake to run), done (nothing to brief), kept (retry later), dropped
-#   updates  one row per checked work item: its Get-OfficeUpdateAction result (+ decision id for G2)
+#   updates  one row per checked work item: its Get-OfficeUpdateAction result (+ decision id for G2),
+#            or action issue-closed for a work item never built whose issue is closed (abandon.ps1 hint)
 #   intake   prep results (action run-intake) for the session to dispatch, at most one per work item
 #   errors   messages for anything that failed and will be retried
 # Inbox items only ever get a brief (they stop at BRIEFED, SPEC §3.8); nothing here plans or builds.
+# -Projects (autopilot, SPEC §3.14): only inbox files and work items of these projects (-like patterns)
+# are handled; inbox files of other projects stay in the inbox untouched. Without it, every project.
+# -NoPurge skips the retention pass (autopilot never deletes anything).
 function Invoke-HuddleTick {
     param(
         [Parameter(Mandatory)][string]$OfficeRoot,
         [Parameter(Mandatory)][hashtable]$WorkItemConfig,
         [Parameter(Mandatory)][hashtable]$OfficeConfig,
+        [AllowEmptyCollection()][string[]]$Projects,
+        [switch]$NoPurge,
+        # Autopilot's council gate (SPEC §3.14): called with a project path and an iid for each inbox file
+        # in scope; a reason (a string) leaves the file in the inbox, unregistered, $null lets it through.
+        [scriptblock]$InboxHold,
         [datetime]$Now = (Get-Date)
     )
+    $scoped = $PSBoundParameters.ContainsKey('Projects')
+    $scope = @(if ($scoped) { $Projects | Where-Object { $_ } })
+    $inScope = {
+        param([string]$ProjectPath)
+        if (-not $scoped) { return $true }
+        foreach ($pattern in $scope) { if ($ProjectPath -like $pattern) { return $true } }
+        $false
+    }
     $inbox = [Collections.Generic.List[object]]::new()
     $updates = [Collections.Generic.List[object]]::new()
     $intake = [Collections.Generic.List[object]]::new()
@@ -269,6 +316,20 @@ function Invoke-HuddleTick {
             $errors.Add("inbox $($f.Name): $($f.Error)")
             continue
         }
+        $project = if ($f.Entry.project) { [string]$f.Entry.project } else { ([string]$f.Entry.reference -split '#')[0] }
+        if (-not (& $inScope $project)) {
+            $inbox.Add([ordered]@{ file = $f.Name; reference = $f.Entry.reference; status = 'skipped'; message = 'not an autopilot project; left in the inbox' })
+            continue
+        }
+        if ($InboxHold) {
+            $iid = 0
+            if ([string]$f.Entry.reference -match '#(\d+)$') { $iid = [int]$Matches[1] }
+            $hold = if ($iid) { & $InboxHold $project $iid } else { 'no iid in the reference' }
+            if ($hold) {
+                $inbox.Add([ordered]@{ file = $f.Name; reference = $f.Entry.reference; status = 'held'; message = "council gate: $hold; left in the inbox" })
+                continue
+            }
+        }
         $p = Invoke-HuddleTakePrep -Ref $f.Entry.reference -Mode brief -Reason 'inbox' @common
         if (-not $p.ok) {
             $status = if ($p.retryable) { 'kept' } else { 'dropped' }
@@ -286,7 +347,27 @@ function Invoke-HuddleTick {
     foreach ($row in @($summary.Items)) {
         if ($queued.Contains($row.Id)) { continue }
         $s = Get-OfficeWorkItem -OfficeRoot $OfficeRoot -Id $row.Id
+        if (-not (& $inScope $s.project)) { continue }
+        # Abandoned (abandon.ps1): finished, so not read, briefed, re-briefed or raised to G2.
+        if ($s['abandonedAt']) { continue }
+        if ($s.state -cin 'PARKED', 'DELIVERED', 'PURGED') { continue }
         $ref = "$($s.project)#$($s.iid)"
+
+        try { $issue = Get-GitLabIssue $WorkItemConfig $s.project $s.iid }
+        catch { $errors.Add("${ref}: $($_.Exception.Message)"); continue }
+        $current = Format-IssueTimestamp $issue.updated_at
+
+        # A work item never built whose issue was closed on GitLab (another way, or not needed): nothing
+        # is briefed, re-briefed or raised, and its state stays. Only I decide to abandon it, so this is
+        # reported on every tick, as a reminder, until abandon.ps1 is run or the issue is reopened.
+        if ($issue.state -ceq 'closed' -and (Test-OfficeNeverBuilt $s)) {
+            $updates.Add([ordered]@{
+                id = $s.id; reference = $ref; state = $s.state; recorded = $s.issueUpdatedAt; current = $current
+                action = 'issue-closed'
+                reason = "issue is closed on GitLab and the work item was never built; if it will not be built, run scripts/abandon.ps1 -Ref `"$ref`""
+            })
+            continue
+        }
 
         if ($s.state -ceq 'NEW') {
             $p = Invoke-HuddleTakePrep -Ref $ref -Mode brief -Reason 'not briefed yet' @common
@@ -294,11 +375,6 @@ function Invoke-HuddleTick {
             elseif (-not $p.ok) { $errors.Add("${ref}: $($p.error)") }
             continue
         }
-        if ($s.state -cin 'PARKED', 'DELIVERED', 'PURGED') { continue }
-
-        try { $issue = Get-GitLabIssue $WorkItemConfig $s.project $s.iid }
-        catch { $errors.Add("${ref}: $($_.Exception.Message)"); continue }
-        $current = Format-IssueTimestamp $issue.updated_at
         $a = Get-OfficeUpdateAction -State $s.state -ResumeTo $s.resumeTo -RecordedUpdatedAt $s.issueUpdatedAt `
             -CurrentUpdatedAt $current -PendingDecision $s.pendingDecision
         $row2 = [ordered]@{ id = $s.id; reference = $ref; state = $s.state; recorded = $s.issueUpdatedAt; current = $current; action = $a.Action; reason = $a.Reason }
@@ -336,14 +412,14 @@ function Invoke-HuddleTick {
 
     # 4. Retention (T17, SPEC §3.7): purge work items DELIVERED for retentionDays or more.
     $purged = @()
-    try {
+    if (-not $NoPurge) { try {
         # Invoke-OfficePurge returns its rows as one array; assigning it first unwraps it to the rows.
         # Piping the call straight into Where-Object filtered the array as a whole: an office with
         # work items but nothing delivered failed here, and a mixed result kept its 'kept' rows.
         $rows = Invoke-OfficePurge -OfficeRoot $OfficeRoot -Config $OfficeConfig -Now $Now
         $purged = @(@($rows) | Where-Object { $_.result -cne 'kept' })
     }
-    catch { $errors.Add("purge: $($_.Exception.Message)") }
+    catch { $errors.Add("purge: $($_.Exception.Message)") } }
 
     [ordered]@{
         ok        = $true
@@ -353,6 +429,8 @@ function Invoke-HuddleTick {
         delivered = $delivered
         unblocked = $unblocked
         purged    = $purged
+        purgeSkipped = [bool]$NoPurge
+        scope     = $(if ($scoped) { , $scope } else { $null })
         errors    = $errors.ToArray()
     }
 }
@@ -372,6 +450,7 @@ function Update-HuddleWaits {
     $unblocked = [Collections.Generic.List[object]]::new()
     $errors = [Collections.Generic.List[string]]::new()
     foreach ($row in @((Get-OfficeSummary -OfficeRoot $OfficeRoot).Items)) {
+        if ($row.Abandoned) { continue }   # finished; nothing will be started when its MR is merged
         foreach ($w in @($row.WaitsFor | Where-Object { -not $_['metAt'] })) {
             $name = "$($w['project'])!$($w['iid'])"
             try {
@@ -547,6 +626,25 @@ function Invoke-HuddleDeliverPrep {
     $mrs = Get-GitLabOpenMrs $WorkItemConfig $s.project $s.build.branch
     $out = Get-OfficeDeliveryInput -OfficeRoot $OfficeRoot -Id $Id -Config $OfficeConfig -Labels $labels -OpenMrs $mrs -Note $Note -GitLabHost $WorkItemConfig.gitlabHost -Now $Now
     $out.gitlabHost = $WorkItemConfig.gitlabHost
+    # CI jira-link-check finds the Jira issue only through a `[KEY](https://<jiraHost>/browse/KEY)`
+    # link in the issue description. A missing link is only a warning:
+    # the delivery goes on. Without `jiraHost` nothing is read.
+    $jiraHost = if ($WorkItemConfig.ContainsKey('jiraHost')) { "$($WorkItemConfig['jiraHost'])" } else { '' }
+    if ($jiraHost) {
+        $out.jiraLinks = @()
+        $out.jiraWarning = $null
+        try {
+            $issue = @(Invoke-GitLabApi -GitLabHost $WorkItemConfig.gitlabHost -Endpoint "$(Get-ProjectApi $s.project)/issues/$($s.iid)")[0]
+            $desc = if ($issue -is [System.Collections.IDictionary]) { [string]$issue['description'] } else { [string]$issue.description }
+            $out.jiraLinks = @(Get-JiraKeysFromDescription -Description $desc -JiraHost $jiraHost)
+            if ($out.jiraLinks.Count -eq 0) {
+                $out.jiraWarning = "The issue description has no Jira link [KEY](https://$jiraHost/browse/KEY): CI jira-link-check will not notify any Jira issue for this MR."
+            }
+        }
+        catch {
+            $out.jiraWarning = "Could not read the issue description to check its Jira link: $($_.Exception.Message)"
+        }
+    }
     $out
 }
 

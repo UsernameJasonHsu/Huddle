@@ -17,7 +17,7 @@ BeforeAll {
         $sb = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
         $scripts = Join-Path $sb 'scripts'
         New-Item -ItemType Directory -Path $scripts -Force | Out-Null
-        foreach ($f in 'notify-decision.ps1', 'Office.psm1') { Copy-Item (Join-Path $script:RepoRoot 'scripts' $f) $scripts }
+        foreach ($f in 'notify-decision.ps1', 'Office.psm1', 'Vault.psm1', 'VaultBoard.psm1') { Copy-Item (Join-Path $script:RepoRoot 'scripts' $f) $scripts }
         Copy-Item $script:Stub (Join-Path $scripts 'WorkItems.psm1')
         New-Item -ItemType Directory -Path (Join-Path $sb 'office') -Force | Out-Null
         $sb
@@ -111,7 +111,7 @@ Describe 'Get-OfficePendingNotifications' {
     It 'reports only the pending decision when a BLOCKED item also has one' {
         $id = Add-Item $script:Office 3
         $null = Set-OfficeWorkItemState -OfficeRoot $script:Office -Id $id -State 'BLOCKED' -Now $script:T0
-        $null = New-OfficeDecision -OfficeRoot $script:Office -Id $id -Gate 'Clarify' -Kind 'question' -Question 'Which export queue?' `
+        $null = New-OfficeDecision -OfficeRoot $script:Office -Id $id -Gate 'Clarify' -Kind 'question' -Question 'Which disk quota?' `
             -Options @('A', 'B') -Now $script:T0
         $n = @(Get-OfficePendingNotifications -OfficeRoot $script:Office)
         $n.Count | Should -Be 1
@@ -325,8 +325,118 @@ Describe 'notify-decision.ps1 permission surface' {
 
     It 'is allowed in settings.json only as the exact command with no arguments' {
         $settings = Get-Content -Raw (Join-Path $script:RepoRoot '.claude' 'settings.json') | ConvertFrom-Json
-        @($settings.permissions.allow) | Should -Be @(
+        @($settings.permissions.allow | Where-Object { $_ -match 'notify-decision' }) | Should -Be @(
             'Bash(pwsh -NoProfile -File scripts/notify-decision.ps1)',
             'PowerShell(pwsh -NoProfile -File scripts/notify-decision.ps1)')
+        # Every rule that skips a G3 prompt is listed here, so a new one is never added silently
+        # (SPEC §3.4 notify-decision, §3.14 autopilot).
+        @($settings.permissions.allow) | Should -Be @(
+            'Bash(pwsh -NoProfile -File scripts/notify-decision.ps1)',
+            'PowerShell(pwsh -NoProfile -File scripts/notify-decision.ps1)',
+            'Bash(pwsh -NoProfile -File scripts/auto-issue.ps1 -Key *)',
+            'PowerShell(pwsh -NoProfile -File scripts/auto-issue.ps1 -Key *)',
+            'Bash(pwsh -NoProfile -File scripts/auto-deliver.ps1 -Id *)',
+            'PowerShell(pwsh -NoProfile -File scripts/auto-deliver.ps1 -Id *)')
+    }
+}
+
+# --- T31: autopilot cards (SPEC §3.14) --------------------------------------------------------------
+
+Describe 'Autopilot notifications (T31)' {
+    BeforeAll {
+        function Add-AutoDelivery([string]$Office, [string]$Id, [int]$MrIid = 31) {
+            $p = Join-Path $Office 'work' $Id 'auto-deliver.json'
+            [IO.File]::WriteAllText($p, (@{ at = '2026-11-06T09:00:00+08:00'; mrIid = $MrIid; url = "https://gitlab.example/grp/proj/-/merge_requests/$MrIid"; decision = 3 } | ConvertTo-Json))
+        }
+        function Add-ManualTestG2([string]$Office, [string]$Id) {
+            New-OfficeDecision -OfficeRoot $Office -Id $Id -Gate 'G2' -Kind 'manual-test' -Question 'G2: grp/proj#1 is READY but needs a manual test before delivery. Did it pass?' `
+                -Options @('Passed', 'Not passed', 'Park') -Context $script:IssueText -Now $script:T0
+        }
+    }
+
+    Context 'Get-OfficePendingNotifications' {
+        BeforeEach {
+            $script:Office = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+            New-Item -ItemType Directory -Path $script:Office | Out-Null
+        }
+
+        It 'returns an MR opened notice for an autopilot delivery, with only the MR number' {
+            $id = Add-Item $script:Office 1
+            Add-AutoDelivery $script:Office $id
+            $n = @(Get-OfficePendingNotifications -OfficeRoot $script:Office)
+            $n.Count | Should -Be 1
+            $n[0].Gate | Should -Be 'MR opened'
+            $n[0].Key | Should -Be 'mr-opened-31'
+            $n[0].Kind | Should -Be 'notice'
+            $n[0].Summary | Should -Be 'Autopilot opened MR !31.'
+            $n[0].DecisionId | Should -BeNullOrEmpty
+        }
+
+        It 'does not return the MR opened notice again once it was recorded' {
+            $id = Add-Item $script:Office 1
+            Add-AutoDelivery $script:Office $id
+            Add-OfficeNotificationRecord -OfficeRoot $script:Office -Id $id -Key 'mr-opened-31' -Gate 'MR opened' -Result sent -Now $script:T0
+            @(Get-OfficePendingNotifications -OfficeRoot $script:Office).Count | Should -Be 0
+        }
+
+        It 'labels a decision autopilot stopped on as Autopilot stop: <kind>' -ForEach @(
+            @{ kind = 'manual-test' }
+            @{ kind = 'autopilot-stop' }
+        ) {
+            $id = Add-Item $script:Office 1
+            $null = New-OfficeDecision -OfficeRoot $script:Office -Id $id -Gate 'G2' -Kind $kind -Question 'G2: grp/proj#1 stopped.' -Options @('a', 'b') -Now $script:T0
+            $n = @(Get-OfficePendingNotifications -OfficeRoot $script:Office)
+            $n[0].Gate | Should -Be 'Autopilot stop · G2'
+            $n[0].Kind | Should -Be 'decision'
+        }
+
+        It 'keeps the gate of every other decision' {
+            $id = Add-Item $script:Office 1
+            $null = Add-G2 $script:Office $id
+            @(Get-OfficePendingNotifications -OfficeRoot $script:Office)[0].Gate | Should -Be 'G2'
+        }
+
+        It 'returns both the pending decision and the MR opened notice of one work item' {
+            $id = Add-Item $script:Office 1
+            Add-AutoDelivery $script:Office $id
+            $null = Add-G2 $script:Office $id
+            @(Get-OfficePendingNotifications -OfficeRoot $script:Office | ForEach-Object Key) | Should -Be @('decision-1', 'mr-opened-31')
+        }
+
+        It 'ignores an auto-deliver.json without an MR number' {
+            $id = Add-Item $script:Office 1
+            [IO.File]::WriteAllText((Join-Path $script:Office 'work' $id 'auto-deliver.json'), '{ "at": "2026-11-06T09:00:00+08:00" }')
+            @(Get-OfficePendingNotifications -OfficeRoot $script:Office).Count | Should -Be 0
+        }
+    }
+
+    Context 'notify-decision.ps1' {
+        BeforeEach {
+            $script:Sb = New-Sandbox
+            $script:Office = Join-Path $script:Sb 'office'
+        }
+
+        It 'sends an MR opened card with its own heading and nothing but the reference and MR number' {
+            $id = Add-Item $script:Office 1
+            Add-AutoDelivery $script:Office $id
+            $r = Invoke-NotifyDecision $script:Sb
+            $r.Json.ok | Should -BeTrue
+            @($r.Json.sent | ForEach-Object { "$($_.reference) $($_.gate)" }) | Should -Be @('grp/proj#1 MR opened')
+            $card = ($r.Bodies | ConvertFrom-Json).attachments[0].content
+            @($card.body | ForEach-Object { $_.text }) | Should -Be @('Huddle: autopilot opened an MR', 'grp/proj#1 · MR opened', 'Autopilot opened MR !31.')
+            $r.Bodies | Should -Not -Match 'TITLE-MARKER'
+            $r.Bodies | Should -Not -Match 'merge_requests'
+            (Invoke-NotifyDecision $script:Sb).Posts.Count | Should -Be 0
+        }
+
+        It 'sends an Autopilot stop card for a manual-test decision without the issue text' {
+            $id = Add-Item $script:Office 1
+            $null = Add-ManualTestG2 $script:Office $id
+            $r = Invoke-NotifyDecision $script:Sb
+            $card = ($r.Bodies | ConvertFrom-Json).attachments[0].content
+            @($card.body | ForEach-Object { $_.text })[0..1] | Should -Be @('Huddle: a decision is waiting for you', 'grp/proj#1 · Autopilot stop · G2')
+            $r.Bodies | Should -Not -Match 'ISSUE-BODY-MARKER'
+            $r.Bodies | Should -Not -Match 'TITLE-MARKER'
+        }
     }
 }

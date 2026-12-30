@@ -3,6 +3,6 @@
 ```yaml
 # Intake 回傳
 outcome: blocked
-summary: '需要開單人確認 STAGING 的匯出格式（brief.md 待釐清問題 Q1）'
+summary: '需要開單人確認 PROD 的配額上限（brief.md 待釐清問題 Q1）'
 next: []
 ```

@@ -16,8 +16,33 @@ const brief = atom({ plugin: 'work-items', key: 'brief' } as const, { ok: 'loadi
 const short = (ref: string) => ref.split('/').pop() ?? ref
 const sev = (source: string) => source.replace(/^(severity|priority)::/, '').split(' ')[0]
 const hasOpenMr = (w: WorkItem) => (w.openMrs ?? []).length > 0
+const isPersonal = (w: WorkItem) => w.lane === 'personal'
 const mrText = (w: WorkItem) =>
   (w.openMrs ?? []).map(m => `!${m.iid}${m.draft ? ' (draft)' : ''}`).join(', ')
+
+// How far an item got in the Huddle office, as filled cells out of BAR_CELLS. The build loop
+// (BUILDING … REVIEW) is one cell: the bar says which gate was passed, not how long is left.
+const BAR_CELLS = 5
+const STAGE_CELLS: Record<string, number> = {
+  NEW: 0,
+  BRIEFED: 1,
+  PLANNED: 2,
+  BUILDING: 3,
+  TESTING: 3,
+  SEC_REVIEW: 3,
+  REVIEW: 3,
+  READY: 4,
+  DELIVERED: 5,
+  PURGED: 5,
+}
+// ' · ███░░ BUILDING' for an item the office took; '' for one it never took or an unknown stage.
+const officeText = (w: WorkItem): string => {
+  if (!w.officeState) return ''
+  const filled = STAGE_CELLS[w.officeStage ?? w.officeState]
+  if (filled === undefined) return ` · ${w.officeState}`
+
+  return ` · ${'█'.repeat(filled)}${'░'.repeat(BAR_CELLS - filled)} ${w.officeState}`
+}
 
 type Row = { n: number; w: WorkItem }
 type Group = { project: string; rows: Row[] }
@@ -35,21 +60,33 @@ const groupByProject = (rows: Row[]): Group[] => {
 }
 
 const statusText = (b: Brief): string => {
+  const text = gitlabStatusText(b)
+  if (b.ok !== true || !b.jira) return text
+
+  return `${text} · Jira ${b.jira.error ? '?' : b.jira.issues.length}`
+}
+
+const gitlabStatusText = (b: Brief): string => {
   if (b.ok === 'loading') return '📋 work items: loading…'
   if (b.ok === false) return '📋 work items: fetch failed (/work-items)'
   if (b.items.length === 0) return '📋 0 open'
+  // Items in my personal projects are counted apart; the rest of the line is about assigned work.
+  const work = b.items.filter(w => !isPersonal(w))
+  const personal = b.items.length - work.length
+  const tail = personal > 0 ? ` · ${personal} personal` : ''
+  if (work.length === 0) return `📋 0 open${tail}`
   // "top" is the first item that still needs work; one with an open MR only waits for review or merge.
-  const todo = b.items.filter(w => !hasOpenMr(w))
-  const inMr = b.items.length - todo.length
+  const todo = work.filter(w => !hasOpenMr(w))
+  const inMr = work.length - todo.length
   if (inMr === 0) {
-    const top = b.items[0]
+    const top = work[0]
 
-    return `📋 ${b.items.length} open · top: ${short(top.reference)} (${sev(top.severitySource)}, idle ${top.idleDays}d)`
+    return `📋 ${work.length} open · top: ${short(top.reference)} (${sev(top.severitySource)}, idle ${top.idleDays}d)${tail}`
   }
-  if (todo.length === 0) return `📋 0 to do · ${inMr} in MR`
+  if (todo.length === 0) return `📋 0 to do · ${inMr} in MR${tail}`
   const top = todo[0]
 
-  return `📋 ${todo.length} to do · ${inMr} in MR · top: ${short(top.reference)} (${sev(top.severitySource)}, idle ${top.idleDays}d)`
+  return `📋 ${todo.length} to do · ${inMr} in MR · top: ${short(top.reference)} (${sev(top.severitySource)}, idle ${top.idleDays}d)${tail}`
 }
 
 async function refresh($: EngineInterface): Promise<void> {
@@ -79,6 +116,8 @@ export const register: Register = on => {
     $.ui.status(statusText(await read($, brief)))
     $.clock.after(1, () => void refresh($))
     $.clock.every(REFRESH_MS, () => void refresh($))
+    // Opened unasked, the pane seats only once the terminal is wide enough; until then it waits.
+    void $.ui.open({ id: PANE, title: 'Work items' })
 
     return next(e)
   })
@@ -106,12 +145,15 @@ export const register: Register = on => {
 
     // Items with an open MR wait for review or merge; they go in a section of their own, after the
     // items that still need work. Every row keeps its number in the one ranked order.
+    // Items in my personal projects rank after all assigned work and get a last section of their own.
     const rows: Row[] = b.items.map((w, i) => ({ n: i + 1, w }))
-    const todo = rows.filter(r => !hasOpenMr(r.w))
-    const inMr = rows.filter(r => hasOpenMr(r.w))
+    const work = rows.filter(r => !isPersonal(r.w))
+    const personal = rows.filter(r => isPersonal(r.w))
+    const todo = work.filter(r => !hasOpenMr(r.w))
+    const inMr = work.filter(r => hasOpenMr(r.w))
     const failed = b.mrLookupFailed ?? []
 
-    const section = (groups: Group[], withMr: boolean) =>
+    const section = (groups: Group[], withMr: boolean | 'if-any') =>
       groups.map(g => (
         <Box flexDirection="column" marginTop={1}>
           <Text bold>▸ {g.project}</Text>
@@ -120,7 +162,8 @@ export const register: Register = on => {
               <Text>
                 {n}. {short(w.reference)} [{sev(w.severitySource)}] idle {w.idleDays}d
                 {w.dueDate ? ` · due ${w.dueDate}` : ''}
-                {withMr ? ` · MR ${mrText(w)}` : ''}
+                {withMr === true || (withMr === 'if-any' && hasOpenMr(w)) ? ` · MR ${mrText(w)}` : ''}
+                {officeText(w)}
               </Text>
               <Text wrap="truncate-end" dimColor>   {w.title}</Text>
             </Box>
@@ -140,7 +183,9 @@ export const register: Register = on => {
           </Box>
         )}
         {inMr.length > 0 && todo.length === 0 && (
-          <Text dimColor>   None: every open work item already has an open MR.</Text>
+          <Text dimColor>
+            {'   '}None: every open {personal.length > 0 ? 'assigned work item' : 'work item'} already has an open MR.
+          </Text>
         )}
         {section(groupByProject(todo), false)}
         {inMr.length > 0 && (
@@ -149,11 +194,42 @@ export const register: Register = on => {
           </Box>
         )}
         {section(groupByProject(inMr), true)}
+        {(personal.length > 0 || b.personalLane === true) && (
+          <Box marginTop={1}>
+            <Text bold color="blue">Personal projects ({personal.length})</Text>
+          </Box>
+        )}
+        {personal.length === 0 && b.personalLane === true && (
+          <Text dimColor>{'   '}No open item in my personal projects is assigned to me.</Text>
+        )}
+        {section(groupByProject(personal), 'if-any')}
         {failed.length > 0 && (
           <Box marginTop={1}>
             <Text color="yellow">
               MR lookup failed for {failed.map(short).join(', ')}; shown as having no open MR, not confirmed.
             </Text>
+          </Box>
+        )}
+        {b.jira && (
+          <Box flexDirection="column" marginTop={1}>
+            <Text bold color="magenta">Jira, assigned to me ({b.jira.error ? '?' : b.jira.issues.length})</Text>
+            {b.jira.error && <Text color="yellow">{b.jira.error}</Text>}
+            {!b.jira.error && b.jira.issues.length === 0 && (
+              <Text dimColor>   No unresolved Jira issue is assigned to me.</Text>
+            )}
+            {b.jira.issues.map(j => (
+              <Box flexDirection="column">
+                <Text>
+                  {j.key} [{j.status}, {j.priority}] idle {j.idleDays}d
+                  {j.dueDate ? ` · due ${j.dueDate}` : ''}
+                  {j.gitlab ? ` · ${short(j.gitlab)}` : ''}
+                </Text>
+                <Text wrap="truncate-end" dimColor>   {j.title}</Text>
+              </Box>
+            ))}
+            {!b.jira.error && b.jira.total > b.jira.issues.length && (
+              <Text dimColor>   Only the first {b.jira.issues.length} of {b.jira.total} are listed.</Text>
+            )}
           </Box>
         )}
       </Box>

@@ -86,21 +86,39 @@ function Get-SourceInfo {
     @{ Source = 'gitlab'; Rank = 1 }
 }
 
-# Sort order: source (Jira before GitLab) -> project priority -> severity -> least recently updated first.
+# Which lane a project is in: 'personal' when its path matches an entry of `personalProjects`
+# (-like wildcards, as in `projectPriority`), otherwise 'work'. Without `personalProjects` every
+# project is 'work'. Huddle counts build slots per lane with the same list (Office.psm1).
+function Get-WorkItemLane {
+    param([hashtable]$Config, [string]$ProjectPath)
+    $list = if ($Config.ContainsKey('personalProjects')) { @($Config['personalProjects']) } else { @() }
+    foreach ($pattern in $list) {
+        if ($pattern -and $ProjectPath -like $pattern) { return 'personal' }
+    }
+    'work'
+}
+
+# Sort order: lane (assigned work before my personal projects) -> source (Jira before GitLab) ->
+# project priority -> severity -> least recently updated first.
 function Get-SortedWorkItems {
     param([Parameter(Mandatory)][hashtable]$Config)
     $now = [DateTimeOffset]::UtcNow
+    $jiraHost = if ($Config.ContainsKey('jiraHost')) { "$($Config['jiraHost'])" } else { '' }
     $rows = foreach ($i in @(Get-AssignedWorkItems -Config $Config)) {
         $ref = $i.references.full
         $project = $ref.Split('#')[0]
         $sev = Get-SeverityInfo -Config $Config -Item $i
         $src = Get-SourceInfo -Config $Config -Item $i
         $updated = [DateTimeOffset]::Parse($i.updated_at)
+        $lane = Get-WorkItemLane -Config $Config -ProjectPath $project
         [pscustomobject]@{
             Id             = $i.id
             Reference      = $ref
             Project        = $project
+            Lane           = $lane
+            LaneRank       = if ($lane -ceq 'personal') { 1 } else { 0 }
             Title          = $i.title
+            JiraKeys       = @(Get-JiraKeysFromDescription -Description $i['description'] -JiraHost $jiraHost)
             Type           = $i.issue_type
             Labels         = @($i.labels)
             WebUrl         = $i.web_url
@@ -114,7 +132,7 @@ function Get-SortedWorkItems {
             IdleDays       = [int][Math]::Floor(($now - $updated).TotalDays)
         }
     }
-    , @($rows | Sort-Object SourceRank, ProjectRank, SeverityRank, UpdatedAt)
+    , @($rows | Sort-Object LaneRank, SourceRank, ProjectRank, SeverityRank, UpdatedAt)
 }
 
 # Keeps the open MRs out of an issue's `closed_by` answer (MRs that close the issue when merged).
@@ -170,5 +188,111 @@ function Get-WorkItemOpenMrs {
     [pscustomobject]@{ Map = $map; Errors = $errors.ToArray() }
 }
 
+# --- Jira issues assigned to me (read-only) ---------------------------------------------------------
+# Jira Server / Data Center REST API v2 with a personal access token. The token lives only in the
+# user environment variable named in `jiraTokenEnvVar`; it is never printed or written to a file.
+
+$script:DefaultJiraJql = 'assignee = currentUser() AND resolution = Unresolved ORDER BY priority DESC, updated ASC'
+
+# The issues in one `/rest/api/2/search` response body, in the order Jira returned them.
+function ConvertFrom-JiraSearchJson {
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Json,
+        [Parameter(Mandatory)][string]$JiraHost,
+        [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow
+    )
+    $parsed = $Json | ConvertFrom-Json -AsHashtable
+    if ($parsed -isnot [hashtable] -or -not $parsed.ContainsKey('issues')) {
+        throw 'The Jira search answer has no "issues" list.'
+    }
+    $issues = @(foreach ($i in @($parsed['issues'])) {
+            if ($null -eq $i) { continue }
+            $f = $i['fields']
+            $name = { param($v) if ($v -is [hashtable] -and $v['name']) { [string]$v['name'] } else { '-' } }
+            # Jira writes the offset as +0800; DateTimeOffset wants +08:00.
+            $updated = [DateTimeOffset]::Parse(("$($f['updated'])" -replace '([+-]\d{2})(\d{2})$', '$1:$2'),
+                [Globalization.CultureInfo]::InvariantCulture)
+            [pscustomobject]@{
+                Key      = [string]$i['key']
+                Title    = [string]$f['summary']
+                Status   = & $name $f['status']
+                Priority = & $name $f['priority']
+                DueDate  = if ($f['duedate']) { [string]$f['duedate'] } else { $null }
+                IdleDays = [int][Math]::Floor(($Now - $updated).TotalDays)
+                WebUrl   = "https://$JiraHost/browse/$($i['key'])"
+            }
+        })
+    $total = if ($parsed.ContainsKey('total')) { [int]$parsed['total'] } else { $issues.Count }
+    [pscustomobject]@{ Issues = $issues; Total = $total }
+}
+
+# Unresolved Jira issues whose assignee is the token's user. Never throws:
+#   Configured  $false when `jiraHost` is not set (the caller shows nothing)
+#   Issues      Key, Title, Status, Priority, DueDate, IdleDays, WebUrl
+#   Total       how many issues match; more than Issues.Count when the list was cut at 100
+#   Error       why the list could not be read ($null when it was read)
+function Get-JiraAssignedIssues {
+    param([Parameter(Mandatory)][hashtable]$Config)
+    $jiraHost = if ($Config.ContainsKey('jiraHost')) { "$($Config['jiraHost'])" } else { '' }
+    $result = [ordered]@{ Configured = [bool]$jiraHost; Host = $jiraHost; Issues = @(); Total = 0; Error = $null }
+    if (-not $jiraHost) { return [pscustomobject]$result }
+
+    $envVar = if ($Config.ContainsKey('jiraTokenEnvVar')) { "$($Config['jiraTokenEnvVar'])" } else { '' }
+    if (-not $envVar) {
+        $result.Error = 'jiraTokenEnvVar is not set in config/work-items.json.'
+        return [pscustomobject]$result
+    }
+    $token = [Environment]::GetEnvironmentVariable($envVar)
+    if (-not $token) { $token = [Environment]::GetEnvironmentVariable($envVar, 'User') }
+    if (-not $token) {
+        $result.Error = "Environment variable $envVar is not set (a Jira personal access token)."
+        return [pscustomobject]$result
+    }
+    $jql = if ($Config.ContainsKey('jiraJql') -and $Config['jiraJql']) { "$($Config['jiraJql'])" } else { $script:DefaultJiraJql }
+    $uri = "https://$jiraHost/rest/api/2/search?jql=$([uri]::EscapeDataString($jql))" +
+        '&fields=summary,status,priority,updated,duedate&maxResults=100'
+    try {
+        $response = Invoke-WebRequest -Uri $uri -Method Get -TimeoutSec 20 -UseBasicParsing `
+            -Headers @{ Authorization = "Bearer $token"; Accept = 'application/json' }
+        $body = [Text.Encoding]::UTF8.GetString($response.RawContentStream.ToArray())
+        $parsed = ConvertFrom-JiraSearchJson -Json $body -JiraHost $jiraHost
+        $result.Issues = @($parsed.Issues)
+        $result.Total = $parsed.Total
+    }
+    catch {
+        # The message of a failed request carries the status, never the request headers.
+        $result.Error = "Reading Jira ($jiraHost) failed: $($_.Exception.Message)"
+    }
+    [pscustomobject]$result
+}
+
+# The Jira keys an issue description links to, with the rule the SupportDesk CI `jira-link-check`
+# job uses: only a Markdown link `[text](https://<jiraHost>/browse/<KEY>)` counts, the key is taken
+# from the URL (not the link text), and plain-text keys or links to another host are ignored.
+# Keys come back in order of appearance, without duplicates.
+function Get-JiraKeysFromDescription {
+    param([AllowNull()][AllowEmptyString()][string]$Description, [AllowNull()][AllowEmptyString()][string]$JiraHost)
+    if (-not $Description -or -not $JiraHost) { return @() }
+    $pattern = '\[[^\]]*\]\(https://' + [regex]::Escape($JiraHost) + '/browse/([A-Za-z][A-Za-z0-9_]*-\d+)\)'
+    $keys = [System.Collections.Generic.List[string]]::new()
+    foreach ($m in [regex]::Matches($Description, $pattern)) {
+        $k = $m.Groups[1].Value.ToUpperInvariant()
+        if (-not $keys.Contains($k)) { $keys.Add($k) }
+    }
+    $keys.ToArray()
+}
+
+# The GitLab work item opened for a Jira issue: the first one whose description links the key
+# (`JiraKeys`, see Get-JiraKeysFromDescription), the same mapping CI uses to notify Jira.
+function Find-WorkItemForJiraKey {
+    param([Parameter(Mandatory)][string]$Key, [AllowEmptyCollection()][object[]]$Items = @())
+    foreach ($w in @($Items)) {
+        if (@($w.JiraKeys) -contains $Key) { return $w.Reference }
+    }
+    $null
+}
+
 Export-ModuleMember -Function Get-WorkItemConfig, Invoke-GitLabApi, Get-AssignedWorkItems, Get-SortedWorkItems,
-    Get-WorkItemOpenMrs, Select-OpenClosingMrs, ConvertFrom-ClosedByJson
+    Get-WorkItemLane,
+    Get-WorkItemOpenMrs, Select-OpenClosingMrs, ConvertFrom-ClosedByJson,
+    ConvertFrom-JiraSearchJson, Get-JiraAssignedIssues, Get-JiraKeysFromDescription, Find-WorkItemForJiraKey

@@ -1,0 +1,66 @@
+{
+  "policy_version": 1,
+  "mode": "shadow",
+  "display_timezone_offset": "+08:00",
+  "time_limits": {
+    "tool_default_seconds": 300,
+    "tool_test_seconds": 5400,
+    "unexpected_inactivity_seconds": 600,
+    "waiting_max_seconds": 7200,
+    "run_lost_after_seconds": 14400,
+    "agent_expected_seconds": {
+      "default": 3600,
+      "intake": 1200,
+      "builder": 5400,
+      "tester": 7200,
+      "security": 1800,
+      "reviewer": 1800,
+      "office": 86400
+    },
+    "monitor_heartbeat_stale_seconds": 120
+  },
+  "rules": {
+    "repeated_tool": {
+      "window_seconds": 300,
+      "min_occurrences": 5,
+      "require_unchanged_result": true,
+      "require_no_progress": true,
+      "ignore_actions": ["等待"]
+    },
+    "repeated_error": {
+      "warning_count": 3,
+      "high_risk_count": 5
+    },
+    "no_progress": {
+      "roles": ["builder"],
+      "window_seconds": 2700,
+      "min_tool_events": 10
+    }
+  },
+  "scores": {
+    "R01": 15,
+    "R02": 20,
+    "R04": 25,
+    "R04_high": 40,
+    "R05": 25,
+    "R06": 30,
+    "R06_waiting": 15,
+    "R08_over_expected": 15,
+    "R11": 30
+  },
+  "levels": [
+    {"min": 80, "name": "CRITICAL"},
+    {"min": 60, "name": "HIGH_RISK"},
+    {"min": 30, "name": "WARNING"},
+    {"min": 0, "name": "NORMAL"}
+  ],
+  "limits": {
+    "max_events_file_bytes": 20971520,
+    "evidence_refs_per_incident": 10
+  },
+  "privacy": {
+    "store_raw_tool_input": false,
+    "store_raw_tool_output": false,
+    "retention_days": 30
+  }
+}

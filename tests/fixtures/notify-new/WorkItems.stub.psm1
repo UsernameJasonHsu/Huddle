@@ -24,10 +24,10 @@ function New-StubItem([long]$Id, [string]$Project, [int]$Iid, [string]$Title) {
 function Get-SortedWorkItems {
     param([hashtable]$Config)
     $items = @(
-        New-StubItem 1001 'acme/SupportDesk' 348 'Check staging export'
-        New-StubItem 1002 'tools/portal/portal' 407 'Search index'
+        New-StubItem 1001 'acme/SupportDesk' 348 'Check TEST disk quota'
+        New-StubItem 1002 'corp/portal/portal' 407 'PDF exports'
     )
-    if ($env:NOTIFY_STUB_SET -eq 'three') { $items += New-StubItem 1003 'tools/rpa/ssl-monitor' 12 '報表匯出逾時檢查（CSV）' }
+    if ($env:NOTIFY_STUB_SET -eq 'three') { $items += New-StubItem 1003 'corp/ops/log-rotator' 12 '日誌輪替檢查（LOG）' }
     , $items
 }
 

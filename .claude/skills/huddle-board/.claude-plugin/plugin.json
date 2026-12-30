@@ -1,0 +1,6 @@
+{
+  "name": "huddle-board",
+  "version": "0.1.0",
+  "description": "Live office board for the Huddle agents: who is coding, testing or talking, plus a replay-ready event log per work item",
+  "types": "./types/index.d.ts"
+}

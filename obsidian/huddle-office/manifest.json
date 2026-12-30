@@ -1,0 +1,9 @@
+{
+  "id": "huddle-office",
+  "name": "Huddle office",
+  "version": "0.1.0",
+  "minAppVersion": "1.5.0",
+  "description": "Shows the Huddle agents at work: who is reading, coding or testing, and work items carried from room to room. Reads the Huddle office folder; writes nothing.",
+  "author": "Huddle",
+  "isDesktopOnly": true
+}

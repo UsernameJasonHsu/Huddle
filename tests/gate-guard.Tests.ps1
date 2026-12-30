@@ -297,3 +297,56 @@ Describe 'gate-guard.ps1 hook wrapper' {
         ($( Invoke-Hook $json ).Stdout | ConvertFrom-Json).hookSpecificOutput.permissionDecision | Should -Be 'deny'
     }
 }
+
+# T29 (SPEC §3.14): auto-issue.ps1 is allowed without a G3 prompt only as the exact command, and only
+# while it is the committed version; anything chained to it is still classified on its own.
+Describe 'auto-issue.ps1 and the G3 gate' {
+    It 'still asks for a write chained after the allowed command: <Command>' -ForEach @(
+        @{ Command = 'pwsh -NoProfile -File scripts/auto-issue.ps1 -Key SUPDEV-1; git push origin main' }
+        @{ Command = 'pwsh -NoProfile -File scripts/auto-issue.ps1 -Key SUPDEV-1 && glab api --method POST projects/1/issues' }
+        @{ Command = 'pwsh -NoProfile -File scripts/auto-issue.ps1 -Key "SUPDEV-1`$(git push)"' }
+    ) {
+        (Get-GateDecision -Command $Command -Cwd $script:RepoRoot -RepoRoot $script:RepoRoot).Decision | Should -Be 'ask'
+    }
+
+    It 'asks while the script differs from the committed version, and lets the committed one through' {
+        $path = Join-Path $script:RepoRoot 'scripts' 'auto-issue.ps1'
+        & git -C $script:RepoRoot ls-files --error-unmatch -- $path 2>$null | Out-Null
+        $tracked = $LASTEXITCODE -eq 0
+        & git -C $script:RepoRoot diff --quiet HEAD -- $path 2>$null
+        $committed = $tracked -and $LASTEXITCODE -eq 0
+        $expected = if ($committed) { 'none' } else { 'ask' }
+        (Get-GateDecision -Command 'pwsh -NoProfile -File scripts/auto-issue.ps1 -Key SUPDEV-1' -Cwd $script:RepoRoot -RepoRoot $script:RepoRoot).Decision |
+            Should -Be $expected
+    }
+
+    It 'is allowed in .claude/settings.json only as pwsh -NoProfile -File scripts/auto-issue.ps1 -Key <key>' {
+        $s = Get-Content -Raw -Encoding utf8 (Join-Path $script:RepoRoot '.claude' 'settings.json') | ConvertFrom-Json
+        $rules = @($s.permissions.allow | Where-Object { $_ -match 'auto-issue' })
+        $rules | Should -Be @(
+            'Bash(pwsh -NoProfile -File scripts/auto-issue.ps1 -Key *)'
+            'PowerShell(pwsh -NoProfile -File scripts/auto-issue.ps1 -Key *)'
+        )
+    }
+}
+
+# T30 (SPEC §3.14): the same rules for auto-deliver.ps1.
+Describe 'auto-deliver.ps1 and the G3 gate' {
+    It 'still asks for a write chained after the allowed command: <Command>' -ForEach @(
+        @{ Command = 'pwsh -NoProfile -File scripts/auto-deliver.ps1 -Id grp-proj-7; git push origin main' }
+        @{ Command = 'pwsh -NoProfile -File scripts/auto-deliver.ps1 -Id grp-proj-7 && glab api --method POST projects/1/merge_requests' }
+    ) {
+        (Get-GateDecision -Command $Command -Cwd $script:RepoRoot -RepoRoot $script:RepoRoot).Decision | Should -Be 'ask'
+    }
+
+    It 'asks while the script differs from the committed version, and lets the committed one through' {
+        $path = Join-Path $script:RepoRoot 'scripts' 'auto-deliver.ps1'
+        & git -C $script:RepoRoot ls-files --error-unmatch -- $path 2>$null | Out-Null
+        $tracked = $LASTEXITCODE -eq 0
+        & git -C $script:RepoRoot diff --quiet HEAD -- $path 2>$null
+        $committed = $tracked -and $LASTEXITCODE -eq 0
+        $expected = if ($committed) { 'none' } else { 'ask' }
+        (Get-GateDecision -Command 'pwsh -NoProfile -File scripts/auto-deliver.ps1 -Id grp-proj-7' -Cwd $script:RepoRoot -RepoRoot $script:RepoRoot).Decision |
+            Should -Be $expected
+    }
+}

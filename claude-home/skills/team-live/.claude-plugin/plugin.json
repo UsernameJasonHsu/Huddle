@@ -1,0 +1,5 @@
+{
+  "name": "team-live",
+  "version": "0.1.0",
+  "description": "Writes what each agent-team teammate is doing right now, and who messages whom, to ~/.claude/team-live/ for the Huddle office view"
+}

@@ -1,0 +1,6 @@
+{
+  "fixProjects": [],
+  "fixKinds": ["docs", "tests", "unreferenced-code"],
+  "maxCandidates": 3,
+  "maxFiles": 30
+}

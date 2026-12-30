@@ -346,6 +346,103 @@ Describe 'Invoke-HuddleTick' {
         $null = Invoke-Tick $script:E
         Should -Invoke -ModuleName Huddle Invoke-GitLabApi -ParameterFilter { $Endpoint -notmatch '^projects/[^/]+/issues/\d+$' } -Times 0 -Exactly
     }
+
+    Context 'closed issues and abandoned work items' {
+        BeforeAll {
+            function Register-At($E, [string[]]$States) {
+                $null = Register-OfficeWorkItem -OfficeRoot $E.Office -ProjectPath 'a/b' -Iid 5 -Title 't' -WebUrl 'u' `
+                    -IssueUpdatedAt '2026-11-05T00:00:00.000Z' -Now $script:T0
+                foreach ($s in $States) { $null = Set-OfficeWorkItemState -OfficeRoot $E.Office -Id 'a-b-5' -State $s -Now $script:T0 }
+            }
+            function Get-Thread($E) { Get-Content -Raw -Encoding utf8 (Join-Path $E.Office 'work' 'a-b-5' 'thread.md') }
+        }
+
+        It 'reports a closed issue of a <Name> item as issue-closed, every tick, and changes nothing' -ForEach @(
+            @{ Name = 'NEW'; States = @(); State = 'NEW' }
+            @{ Name = 'BRIEFED'; States = @('BRIEFED'); State = 'BRIEFED' }
+            @{ Name = 'PLANNED'; States = @('BRIEFED', 'PLANNED'); State = 'PLANNED' }
+            @{ Name = 'BLOCKED from BRIEFED'; States = @('BRIEFED', 'BLOCKED'); State = 'BLOCKED' }
+        ) {
+            Register-At $script:E $States
+            # Edited when it was closed: an open issue in this state would be re-briefed.
+            Set-Issue 'a/b#5' '2026-11-06T01:00:00.000Z' -State 'closed'
+            foreach ($pass in 1, 2) {
+                $r = Invoke-Tick $script:E
+                @($r.updates).Count | Should -Be 1
+                $r.updates[0].action | Should -Be 'issue-closed'
+                $r.updates[0].reference | Should -Be 'a/b#5'
+                $r.updates[0].reason | Should -BeLike '*scripts/abandon.ps1 -Ref "a/b#5"*'
+                @($r.intake).Count | Should -Be 0
+                @($r.errors).Count | Should -Be 0
+            }
+            $s = Get-OfficeWorkItem -OfficeRoot $script:E.Office -Id 'a-b-5'
+            $s.state | Should -Be $State
+            $s.issueUpdatedAt | Should -Be '2026-11-05T00:00:00.000Z'
+            $s.pendingDecision | Should -BeNullOrEmpty
+            if (Test-Path (Join-Path $script:E.Office 'work' 'a-b-5' 'thread.md')) { Get-Thread $script:E | Should -Not -Match 'assign' }
+        }
+
+        It 'keeps raising G2 for a closed issue once the item was built' {
+            Register-At $script:E 'BRIEFED', 'PLANNED'
+            $null = Set-OfficeWorkItemState -OfficeRoot $script:E.Office -Id 'a-b-5' -State 'BUILDING' -DecisionId 1 -Now $script:T0
+            Set-Issue 'a/b#5' '2026-11-06T01:00:00.000Z' -State 'closed'
+            (Invoke-Tick $script:E).updates[0].action | Should -Be 'raise-g2'
+        }
+
+        It 'still briefs a NEW item and re-briefs a BRIEFED one when the issue is open' {
+            Register-At $script:E @()
+            Set-Issue 'a/b#5' '2026-11-05T00:00:00.000Z'
+            $r = Invoke-Tick $script:E
+            @($r.intake.id) | Should -Be @('a-b-5')
+            @($r.updates).Count | Should -Be 0
+            $null = Complete-Queued $script:E $r.intake[0]
+            Set-Issue 'a/b#5' '2026-11-06T01:00:00.000Z'
+            (Invoke-Tick $script:E).updates[0].action | Should -Be 'rebrief'
+        }
+
+        It 'skips an abandoned item entirely: no GitLab read, no brief, no G2' {
+            Register-At $script:E 'BRIEFED'
+            $null = Stop-OfficeWorkItem -OfficeRoot $script:E.Office -Id 'a-b-5' -Now $script:T0
+            Set-Issue 'a/b#5' '2026-11-06T01:00:00.000Z' -State 'closed'
+            $r = Invoke-Tick $script:E
+            @($r.updates).Count | Should -Be 0
+            @($r.intake).Count | Should -Be 0
+            @($r.errors).Count | Should -Be 0
+            Should -Invoke -ModuleName Huddle Invoke-GitLabApi -Times 0 -Exactly
+            # Same for an open, edited issue and a NEW item.
+            Set-Issue 'a/b#5' '2026-11-07T01:00:00.000Z'
+            @((Invoke-Tick $script:E).updates).Count | Should -Be 0
+        }
+
+        It 'skips an abandoned NEW item, even from the inbox' {
+            Register-At $script:E @()
+            $null = Stop-OfficeWorkItem -OfficeRoot $script:E.Office -Id 'a-b-5' -Now $script:T0
+            Set-Issue 'a/b#5' '2026-11-05T00:00:00.000Z'
+            $null = Write-OfficeInboxItem -OfficeRoot $script:E.Office -Id 9005 -Reference 'a/b#5' -Title 't' -WebUrl 'u'
+            $r = Invoke-Tick $script:E
+            @($r.intake).Count | Should -Be 0
+            $r.inbox[0].status | Should -Be 'done'
+            Should -Invoke -ModuleName Huddle Invoke-GitLabApi -Times 0 -Exactly
+            (Get-OfficeWorkItem -OfficeRoot $script:E.Office -Id 'a-b-5').state | Should -Be 'NEW'
+        }
+
+        It 'take prep returns action none for an abandoned item in every mode, without reading the issue' {
+            Register-At $script:E 'BRIEFED', 'PLANNED'
+            $null = Stop-OfficeWorkItem -OfficeRoot $script:E.Office -Id 'a-b-5' -Now $script:T0
+            foreach ($mode in 'take', 'brief', 'rebrief') {
+                $p = Invoke-HuddleTakePrep -Ref 'a/b#5' -OfficeRoot $script:E.Office -WorkItemConfig $script:E.Wcfg `
+                    -OfficeConfig $script:E.Ocfg -Mode $mode -Now $script:T0
+                $p.ok | Should -BeTrue
+                $p.action | Should -Be 'none'
+                $p.state | Should -Be 'PLANNED'
+                $p.abandonedAt | Should -Not -BeNullOrEmpty
+                $p.reason | Should -BeLike "a/b#5 was abandoned at $($p.abandonedAt)*"
+                $p.message | Should -Be $p.reason
+            }
+            Should -Invoke -ModuleName Huddle Invoke-GitLabApi -Times 0 -Exactly
+            Test-Path (Join-Path $script:E.Office 'work' 'a-b-5' 'decisions') | Should -BeFalse
+        }
+    }
 }
 
 Describe 'Delivered MRs (T20, SPEC §3.11)' {
@@ -660,5 +757,92 @@ Describe 'Complete-OfficeIntake refuses states Intake does not own' {
         foreach ($s in 'BRIEFED', 'PLANNED') { $null = Set-OfficeWorkItemState -OfficeRoot $e.Office -Id 'a-b-5' -State $s }
         $null = Set-OfficeWorkItemState -OfficeRoot $e.Office -Id 'a-b-5' -State 'BUILDING' -DecisionId 1
         { Complete-OfficeIntake -OfficeRoot $e.Office -Id 'a-b-5' -ReplyText 'x' } | Should -Throw '*cannot be applied*'
+    }
+}
+
+# Autopilot scope (SPEC §3.14): /huddle-auto ticks only the autopilot projects and never purges.
+Describe 'Invoke-HuddleTick limited to autopilot projects' {
+    BeforeEach {
+        $script:E = New-Env
+        $repoC = Join-Path (Split-Path -Parent $script:E.Office) 'repo-c'
+        New-Item -ItemType Directory -Path $repoC -Force | Out-Null
+        $script:E.Ocfg.projects = @($script:E.Ocfg.projects) + @(@{ match = 'c/*'; repoPath = $repoC; baseBranch = $null; commands = @{} })
+        $script:Issues = @{}
+        $script:Assigned = @()
+        Mock -ModuleName Huddle Get-SortedWorkItems { , @($script:Assigned) }
+        Mock -ModuleName Huddle Invoke-GitLabApi {
+            if (-not $script:Issues.ContainsKey($Endpoint)) { throw "glab api $Endpoint failed (exit 1): 404 Not Found" }
+            , @($script:Issues[$Endpoint])
+        }
+        Mock -ModuleName Huddle Invoke-OfficePurge { throw 'the retention pass must not run' }
+        function Invoke-ScopedTick($E, [string[]]$Projects) {
+            Invoke-HuddleTick -OfficeRoot $E.Office -WorkItemConfig $E.Wcfg -OfficeConfig $E.Ocfg -Projects $Projects -NoPurge -Now $script:T0
+        }
+    }
+
+    It 'briefs inbox items of the listed projects and leaves the others in the inbox untouched' {
+        Set-Issue 'a/b#5' '2026-11-05T00:00:00.000Z'
+        Set-Issue 'c/d#6' '2026-11-05T00:00:00.000Z'
+        $null = Write-OfficeInboxItem -OfficeRoot $script:E.Office -Id 9005 -Reference 'a/b#5' -Title 't' -WebUrl 'u'
+        $null = Write-OfficeInboxItem -OfficeRoot $script:E.Office -Id 9006 -Reference 'c/d#6' -Title 't' -WebUrl 'u'
+        $r = Invoke-ScopedTick $script:E @('a/*')
+        @($r.intake.id) | Should -Be @('a-b-5')
+        @($r.inbox | Where-Object reference -eq 'c/d#6').status | Should -Be 'skipped'
+        Test-Path (Join-Path $script:E.Office 'inbox' '9006.json') | Should -BeTrue
+        Test-Path (Join-Path $script:E.Office 'inbox' '9005.json') | Should -BeFalse
+        Test-Path (Join-Path $script:E.Office 'work' 'c-d-6') | Should -BeFalse
+        @($r.errors).Count | Should -Be 0
+        $r.scope | Should -Be @('a/*')
+    }
+
+    It 'checks only the work items of the listed projects' {
+        Set-Issue 'a/b#5' '2026-11-05T00:00:00.000Z'
+        Set-Issue 'c/d#6' '2026-11-05T00:00:00.000Z'
+        $null = Register-OfficeWorkItem -OfficeRoot $script:E.Office -ProjectPath 'a/b' -Iid 5 -Title 't' -WebUrl 'u' -Now $script:T0
+        $null = Register-OfficeWorkItem -OfficeRoot $script:E.Office -ProjectPath 'c/d' -Iid 6 -Title 't' -WebUrl 'u' -Now $script:T0
+        $r = Invoke-ScopedTick $script:E @('a/*')
+        @($r.intake.id) | Should -Be @('a-b-5')
+    }
+
+    It 'handles nothing when no project is listed' {
+        Set-Issue 'a/b#5' '2026-11-05T00:00:00.000Z'
+        $null = Write-OfficeInboxItem -OfficeRoot $script:E.Office -Id 9005 -Reference 'a/b#5' -Title 't' -WebUrl 'u'
+        $r = Invoke-ScopedTick $script:E @()
+        @($r.intake).Count | Should -Be 0
+        Test-Path (Join-Path $script:E.Office 'inbox' '9005.json') | Should -BeTrue
+    }
+
+    It 'skips the retention pass with -NoPurge' {
+        $r = Invoke-ScopedTick $script:E @('a/*')
+        @($r.purged).Count | Should -Be 0
+        @($r.errors).Count | Should -Be 0
+        $r.purgeSkipped | Should -BeTrue
+        Should -Invoke -ModuleName Huddle Invoke-OfficePurge -Times 0
+    }
+
+    It 'keeps the full pass without -Projects (the /huddle-tick behavior)' {
+        Mock -ModuleName Huddle Invoke-OfficePurge { , @() }
+        Set-Issue 'c/d#6' '2026-11-05T00:00:00.000Z'
+        $null = Write-OfficeInboxItem -OfficeRoot $script:E.Office -Id 9006 -Reference 'c/d#6' -Title 't' -WebUrl 'u'
+        $r = Invoke-HuddleTick -OfficeRoot $script:E.Office -WorkItemConfig $script:E.Wcfg -OfficeConfig $script:E.Ocfg -Now $script:T0
+        @($r.intake.id) | Should -Be @('c-d-6')
+        $r.scope | Should -BeNullOrEmpty
+        $r.purgeSkipped | Should -BeFalse
+        Should -Invoke -ModuleName Huddle Invoke-OfficePurge -Times 1
+    }
+}
+
+Describe 'huddle-tick.ps1 -Autopilot' {
+    It 'passes the autopilot projects and -NoPurge to the tick' {
+        $text = Get-Content -Raw -Encoding utf8 (Join-Path $script:RepoRoot 'scripts' 'huddle-tick.ps1')
+        $text | Should -Match '\[switch\]\$Autopilot'
+        $text | Should -Match 'Get-AutopilotConfig'
+        $text | Should -Match 'NoPurge = \$true'
+    }
+
+    It '/huddle-auto ticks with -Autopilot, never the full /huddle-tick pass' {
+        $cmd = Get-Content -Raw -Encoding utf8 (Join-Path $script:RepoRoot '.claude' 'commands' 'huddle-auto.md')
+        $cmd | Should -Match 'scripts/huddle-tick\.ps1 -Autopilot'
+        $cmd | Should -Not -Match 'Run steps 1 and 2 of `\.claude/commands/huddle-tick\.md`'
     }
 }

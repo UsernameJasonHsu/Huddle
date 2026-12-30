@@ -33,5 +33,6 @@ try {
 catch {
     $out = [ordered]@{ ok = $false; ref = $Ref; error = $_.Exception.Message }
 }
+if (Get-Command Sync-OfficeVault -ErrorAction Ignore) { Sync-OfficeVault -OfficeRoot $OfficeRoot }   # SPEC §3.15
 $out | ConvertTo-Json -Depth 5
 exit 0

@@ -13,7 +13,7 @@ BeforeAll {
         $sb = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
         $scripts = Join-Path $sb 'scripts'
         New-Item -ItemType Directory -Path $scripts -Force | Out-Null
-        foreach ($f in 'notify-new.ps1', 'Office.psm1') { Copy-Item (Join-Path $script:RepoRoot 'scripts' $f) $scripts }
+        foreach ($f in 'notify-new.ps1', 'Office.psm1', 'Vault.psm1', 'VaultBoard.psm1') { Copy-Item (Join-Path $script:RepoRoot 'scripts' $f) $scripts }
         Copy-Item (Join-Path $script:Fixtures 'WorkItems.stub.psm1') (Join-Path $scripts 'WorkItems.psm1')
         $sb
     }
@@ -94,7 +94,7 @@ Describe 'notify-new.ps1 inbox' {
         $r = Invoke-Notify $sb -Set three
         $r.ExitCode | Should -Be 0
         $r.Posts.Count | Should -Be 0
-        Test-Path (Join-Path $sb 'office') | Should -BeFalse
+        Test-Path (Join-Path $sb 'office' 'inbox') | Should -BeFalse
         Get-Seen $sb | Should -Be @(1001, 1002, 1003)
     }
 
@@ -106,11 +106,11 @@ Describe 'notify-new.ps1 inbox' {
         (Get-Inbox $sb).Name | Should -Be @('1002.json', '1003.json')
         $e = Get-Content -Raw -Encoding utf8 (Join-Path $sb 'office' 'inbox' '1003.json') | ConvertFrom-Json -AsHashtable -DateKind String
         $e.id | Should -Be 1003
-        $e.reference | Should -Be 'tools/rpa/ssl-monitor#12'
-        $e.project | Should -Be 'tools/rpa/ssl-monitor'
+        $e.reference | Should -Be 'corp/ops/log-rotator#12'
+        $e.project | Should -Be 'corp/ops/log-rotator'
         $e.iid | Should -Be 12
-        $e.title | Should -Be '報表匯出逾時檢查（CSV）'
-        $e.webUrl | Should -Be 'https://gitlab.example/tools/rpa/ssl-monitor/-/work_items/12'
+        $e.title | Should -Be '日誌輪替檢查（LOG）'
+        $e.webUrl | Should -Be 'https://gitlab.example/corp/ops/log-rotator/-/work_items/12'
         $e.issueUpdatedAt | Should -Be '2026-11-01T02:03:04.500Z'
         $e.receivedAt | Should -Match '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$'
     }
@@ -138,8 +138,8 @@ Describe 'notify-new.ps1 inbox' {
         $r = Invoke-Notify $sb -Set three
         $r.ExitCode | Should -Be 0
         $r.Posts.Count | Should -Be 1
-        $r.Output | Should -Match 'Failed to write inbox entry for tools/rpa/ssl-monitor#12'
-        $r.Output | Should -Match 'Notified: tools/rpa/ssl-monitor#12'
+        $r.Output | Should -Match 'Failed to write inbox entry for corp/ops/log-rotator#12'
+        $r.Output | Should -Match 'Notified: corp/ops/log-rotator#12'
         Get-Seen $sb | Should -Be @(1001, 1002, 1003)
     }
 
@@ -148,6 +148,44 @@ Describe 'notify-new.ps1 inbox' {
         $r = Invoke-Notify $sb
         $r.Output | Should -Be 'No new work items.'
         @(Get-Inbox $sb).Count | Should -Be 0
+    }
+}
+
+Describe 'notify-new.ps1 assigned snapshot' {
+    BeforeAll {
+        function Get-Assigned([string]$Sandbox) {
+            $p = Join-Path $Sandbox 'office' 'assigned.json'
+            if (-not (Test-Path -LiteralPath $p)) { return $null }
+            Get-Content -Raw -Encoding utf8 -LiteralPath $p | ConvertFrom-Json
+        }
+    }
+
+    It 'writes everything assigned to me on the first run too, in the order given' {
+        $sb = New-Sandbox
+        $null = Invoke-Notify -Sandbox $sb -Set three
+        $a = Get-Assigned $sb
+        @($a.items).Count | Should -Be 3
+        @($a.items | ForEach-Object reference) | Should -Be @('acme/SupportDesk#348', 'corp/portal/portal#407', 'corp/ops/log-rotator#12')
+        $a.items[2].title | Should -Be '日誌輪替檢查（LOG）'
+        $a.items[0].id | Should -Be '1001'
+        $a.items[0].webUrl | Should -Be 'https://gitlab.example/acme/SupportDesk/-/work_items/348'
+        [DateTimeOffset]::Parse($a.fetchedAt) | Should -BeGreaterThan ([DateTimeOffset]::Now.AddMinutes(-5))
+        Test-Path -LiteralPath (Join-Path $sb 'office' 'assigned.json.tmp') | Should -BeFalse
+    }
+
+    It 'replaces the list when an item is no longer assigned' {
+        $sb = New-Sandbox
+        Set-Seen $sb 1001, 1002, 1003
+        $null = Invoke-Notify -Sandbox $sb -Set three
+        $null = Invoke-Notify -Sandbox $sb -Set two
+        @((Get-Assigned $sb).items).Count | Should -Be 2
+    }
+
+    It 'writes nothing in dry-run' {
+        $sb = New-Sandbox
+        Set-Seen $sb 1001
+        $null = Invoke-Notify -Sandbox $sb -DryRun
+        Get-Assigned $sb | Should -BeNullOrEmpty
     }
 }
 

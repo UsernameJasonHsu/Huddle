@@ -5,6 +5,7 @@
 # Items whose post fails are left out of the state file so they retry next run.
 # Each new item is also written to office/inbox/<id>.json for the Huddle office (SPEC §3.5);
 # a failed inbox write only warns and never stops the Teams post. -DryRun writes no inbox files.
+# Every run also writes office/assigned.json: all that is assigned to me now (not in -DryRun).
 param([switch]$DryRun)
 
 $ErrorActionPreference = 'Stop'
@@ -53,7 +54,30 @@ function New-TeamsCard {
     }
 }
 
+# Everything assigned to me now, for the Huddle office view (SPEC §3.15): office/assigned.json,
+# written whole on every run and moved into place. A failed write only warns.
+function Write-AssignedSnapshot {
+    param($Items)
+    try {
+        New-Item -ItemType Directory -Force -Path $officeRoot | Out-Null
+        $doc = [ordered]@{
+            fetchedAt = [DateTimeOffset]::Now.ToString('o')
+            items     = @($Items | ForEach-Object {
+                    [ordered]@{
+                        id = "$($_.Id)"; reference = $_.Reference; title = $_.Title; webUrl = $_.WebUrl
+                        updatedAt = $_.UpdatedAt.ToUniversalTime().ToString('o'); severity = $_.SeveritySource
+                    }
+                })
+        }
+        $tmp = Join-Path $officeRoot 'assigned.json.tmp'
+        ConvertTo-Json -InputObject $doc -Depth 5 | Set-Content -Encoding utf8 -LiteralPath $tmp
+        Move-Item -LiteralPath $tmp -Destination (Join-Path $officeRoot 'assigned.json') -Force
+    }
+    catch { Write-Warning "Failed to write office/assigned.json: $($_.Exception.Message)" }
+}
+
 $items = Get-SortedWorkItems -Config $config
+if (-not $DryRun) { Write-AssignedSnapshot -Items $items }
 $currentIds = @($items | ForEach-Object { $_.Id })
 
 if (-not (Test-Path -LiteralPath $statePath)) {

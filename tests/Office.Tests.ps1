@@ -36,10 +36,11 @@ BeforeAll {
 }
 
 Describe 'Get-OfficeConfig' {
-    It 'loads the committed config/office.example.json' {
-        $c = Get-OfficeConfig -Path (Join-Path $script:RepoRoot 'config' 'office.example.json')
+    It 'loads the committed config/office.json' {
+        $c = Get-OfficeConfig -Path (Join-Path $script:RepoRoot 'config' 'office.json')
         $c.maxAutoRounds | Should -Be 3
-        $c.maxActiveBuilds | Should -Be 1
+        # How many builds run at once is mine to tune, so only its shape is checked.
+        $c.maxActiveBuilds | Should -BeGreaterThan 0
         $c.retentionDays | Should -Be 30
         $c.unknownProject | Should -Be 'auto-clone'
         $c.projects[0].match | Should -Be 'acme/SupportDesk'
@@ -86,7 +87,7 @@ Describe 'Get-OfficeWorkItemId' {
     }
 
     It 'flattens nested namespaces' {
-        Get-OfficeWorkItemId -ProjectPath 'tools/portal/portal' -Iid 7 | Should -Be 'tools-portal-portal-7'
+        Get-OfficeWorkItemId -ProjectPath 'corp/portal/portal' -Iid 7 | Should -Be 'corp-portal-portal-7'
     }
 
     It 'replaces characters that are unsafe in a folder name' {
@@ -102,8 +103,8 @@ Describe 'Project resolution and path naming (T6)' {
             unknownProject = 'auto-clone'
             projects       = @(
                 @{ match = 'acme/SupportDesk'; repoPath = 'Q:\src\SupportDesk'; baseBranch = $null; commands = @{} },
-                @{ match = 'tools/portal/*'; repoPath = 'Q:\src\portal'; baseBranch = 'develop'; commands = @{} },
-                @{ match = 'tools/*'; repoPath = 'Q:\src\tools-any'; baseBranch = $null; commands = @{} }
+                @{ match = 'corp/portal/*'; repoPath = 'Q:\src\portal'; baseBranch = 'develop'; commands = @{} },
+                @{ match = 'corp/*'; repoPath = 'Q:\src\corp-any'; baseBranch = $null; commands = @{} }
             )
         }
     }
@@ -122,12 +123,12 @@ Describe 'Project resolution and path naming (T6)' {
         }
 
         It 'resolves a wildcard match and takes the first matching entry' {
-            $r = Resolve-OfficeProject -Config $script:Cfg -ProjectPath 'tools/portal/portal'
+            $r = Resolve-OfficeProject -Config $script:Cfg -ProjectPath 'corp/portal/portal'
             $r.Registered | Should -BeTrue
-            $r.Project.match | Should -Be 'tools/portal/*'
+            $r.Project.match | Should -Be 'corp/portal/*'
             $r.Project.baseBranch | Should -Be 'develop'
-            (Resolve-OfficeProject -Config $script:Cfg -ProjectPath 'tools/rpa/ssl-monitor').Project.match |
-                Should -Be 'tools/*'
+            (Resolve-OfficeProject -Config $script:Cfg -ProjectPath 'corp/ops/log-rotator').Project.match |
+                Should -Be 'corp/*'
         }
 
         It 'resolves an unregistered project to the auto-clone path' {
@@ -142,17 +143,17 @@ Describe 'Project resolution and path naming (T6)' {
             (Resolve-OfficeProject -Config $cfg -ProjectPath 'a/b').Registered | Should -BeFalse
         }
 
-        It 'resolves against the committed config/office.example.json' {
-            $c = Get-OfficeConfig -Path (Join-Path $script:RepoRoot 'config' 'office.example.json')
+        It 'resolves against the committed config/office.json' {
+            $c = Get-OfficeConfig -Path (Join-Path $script:RepoRoot 'config' 'office.json')
             (Resolve-OfficeProject -Config $c -ProjectPath 'acme/SupportDesk').Registered | Should -BeTrue
-            (Resolve-OfficeProject -Config $c -ProjectPath 'tools/portal/portal').Registered | Should -BeFalse
+            (Resolve-OfficeProject -Config $c -ProjectPath 'huddle-test/never-registered').Registered | Should -BeFalse
         }
     }
 
     Context 'Get-OfficeClonePath' {
         It 'keeps nested namespaces as nested folders' {
-            Get-OfficeClonePath -Config $script:Cfg -ProjectPath 'tools/rpa/ssl-monitor' |
-                Should -Be 'Q:\huddle-workspace\repos\tools\rpa\ssl-monitor'
+            Get-OfficeClonePath -Config $script:Cfg -ProjectPath 'corp/ops/log-rotator' |
+                Should -Be 'Q:\huddle-workspace\repos\corp\ops\log-rotator'
         }
 
         It 'rejects project paths that could escape the workspace: <Path>' -ForEach @(
@@ -176,18 +177,18 @@ Describe 'Project resolution and path naming (T6)' {
         }
 
         It 'flattens nested namespaces' {
-            Get-OfficeWorktreePath -Config $script:Cfg -ProjectPath 'tools/portal/portal' -Iid 407 |
-                Should -Be 'Q:\huddle-workspace\worktrees\tools-portal-portal-407'
+            Get-OfficeWorktreePath -Config $script:Cfg -ProjectPath 'corp/portal/portal' -Iid 407 |
+                Should -Be 'Q:\huddle-workspace\worktrees\corp-portal-portal-407'
         }
     }
 
     Context 'Get-OfficeBranchName' {
         It 'slugs a mixed CJK / ASCII title: <Title>' -ForEach @(
-            @{ Title = '[DESK-91] [報表] Export Filters：報表頁提供可一鍵套用的 filter'; Iid = 422
-               Expected = 'huddle/422-desk-91-export-filters-filter' }
-            @{ Title = '確認 STAGING 匯出排程：手冊記載 STAGING 未啟用 nightly export 工作'; Iid = 348
-               Expected = 'huddle/348-staging-staging-nightly-export' }
-            @{ Title = '[Feature] 報表匯出逾時檢查（CSV）'; Iid = 12; Expected = 'huddle/12-feature-csv' }
+            @{ Title = '[SUPDEV-91] [小工具] Saved Filters：清單頁提供可一鍵套用的 filter'; Iid = 422
+               Expected = 'huddle/422-supdev-91-saved-filters-filter' }
+            @{ Title = '確認 PROD 磁碟配額狀態：runbook 記載 PROD 未設定 node19 quota 門檻值'; Iid = 348
+               Expected = 'huddle/348-prod-runbook-prod-node19-quota' }
+            @{ Title = '[Feature] 日誌輪替檢查（LOG）'; Iid = 12; Expected = 'huddle/12-feature-log' }
         ) {
             Get-OfficeBranchName -Iid $Iid -Title $Title | Should -Be $Expected
         }
@@ -248,11 +249,11 @@ Describe 'Register-OfficeWorkItem' {
 
     It 'stores the reference data given at registration' {
         $root = New-Office
-        $s = Register-Test $root -Iid 12 -Project 'tools/rpa/ssl-monitor'
-        $s.project | Should -Be 'tools/rpa/ssl-monitor'
+        $s = Register-Test $root -Iid 12 -Project 'corp/ops/log-rotator'
+        $s.project | Should -Be 'corp/ops/log-rotator'
         $s.iid | Should -Be 12
         $s.title | Should -Be 'Item 12'
-        $s.webUrl | Should -Be 'https://gitlab.example/tools/rpa/ssl-monitor/-/work_items/12'
+        $s.webUrl | Should -Be 'https://gitlab.example/corp/ops/log-rotator/-/work_items/12'
     }
 }
 
@@ -405,10 +406,10 @@ Describe 'Add-OfficeThreadEntry' {
         $root = New-Office
         $id = (Register-Test $root).id
         Add-OfficeThreadEntry -OfficeRoot $root -Id $id -From 'security' -To 'builder' -Kind 'objection' `
-            -Body 'src/Api/CaseController.cs:88 missing ownership check (IDOR, high).' -Refs 'security-report.md#F-2' -Now $script:T0
+            -Body 'src/Api/ItemController.cs:88 missing ownership check (IDOR, high).' -Refs 'security-report.md#F-2' -Now $script:T0
         $text = Get-Content -Raw -Encoding utf8 (Join-Path $root 'work' $id 'thread.md')
         $text | Should -Match ([regex]::Escape("### [2026-11-05 14:32] security $([char]0x2192) builder $([char]0x00B7) objection"))
-        $text | Should -Match ([regex]::Escape('src/Api/CaseController.cs:88 missing ownership check (IDOR, high).'))
+        $text | Should -Match ([regex]::Escape('src/Api/ItemController.cs:88 missing ownership check (IDOR, high).'))
         $text | Should -Match ([regex]::Escape('refs: security-report.md#F-2'))
     }
 
@@ -472,6 +473,143 @@ Describe 'Get-OfficeSummary' {
         Move-Test $root $id 'BRIEFED', 'PLANNED', 'BUILDING', 'REVIEW', 'READY', 'DELIVERED', 'PURGED'
         (Get-OfficeSummary -OfficeRoot $root).Idle | Should -BeTrue
     }
+
+    It 'marks an abandoned work item in the summary and the brief, keeping its state' {
+        $root = New-Office
+        $a = (Register-Test $root -Iid 1).id
+        $b = (Register-Test $root -Iid 2).id
+        Move-Test $root $b 'BRIEFED'
+        $null = Stop-OfficeWorkItem -OfficeRoot $root -Id $b -Now $script:T0
+        $s = Get-OfficeSummary -OfficeRoot $root
+        ($s.Items | Where-Object Id -EQ $a).Abandoned | Should -BeNullOrEmpty
+        ($s.Items | Where-Object Id -EQ $b).Abandoned | Should -Not -BeNullOrEmpty
+        ($s.Items | Where-Object Id -EQ $b).State | Should -Be 'BRIEFED'
+        $brief = Format-OfficeBrief -Summary $s
+        $brief.Context | Should -Contain '| acme/SupportDesk#2 | Item 2 | BRIEFED (abandoned) | - | - |'
+        $brief.Context | Should -Contain '| acme/SupportDesk#1 | Item 1 | NEW | - | - |'
+        $brief.Display | Should -Contain '  acme/SupportDesk#2  BRIEFED (abandoned)'
+    }
+}
+
+Describe 'The watchdog in the office brief (SPEC §3.16)' {
+    BeforeAll {
+        function Write-Summary([string]$At, [object[]]$Incidents) {
+            $path = Join-Path $TestDrive "summary-$([guid]::NewGuid()).json"
+            [IO.File]::WriteAllText($path, (@{ mode = 'shadow'; lastScanAt = $At; incidents = $Incidents } | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
+            $path
+        }
+        $script:Now = [DateTimeOffset]::Parse('2026-12-21T06:10:00Z')
+    }
+
+    It 'shows nothing when the watchdog was never set up' {
+        $root = New-Office
+        $null = Register-Test $root
+        $s = Get-OfficeSummary -OfficeRoot $root -WatchdogSummaryPath (Join-Path $TestDrive 'none.json') -Now $script:Now
+        $s.Watchdog | Should -BeNullOrEmpty
+        (Format-OfficeBrief -Summary $s).Context -join "`n" | Should -Not -Match 'Watchdog'
+        # Callers that pass no path see no watchdog either.
+        (Get-OfficeSummary -OfficeRoot $root).Watchdog | Should -BeNullOrEmpty
+    }
+
+    It 'lists each open incident, also in an idle office' {
+        $path = Write-Summary '2026-12-21T06:08:00.000Z' @(
+            @{ id = 'INC-00002'; item = 'a-1'; role = 'builder'; rule = 'R04'; level = 'WARNING'; riskScore = 40; status = 'open'; text = 'the same error 5x since the last progress (assertion)' }
+            @{ id = 'INC-00001'; item = 'a-1'; role = 'builder'; rule = 'R08'; level = 'NORMAL'; riskScore = 40; status = 'acknowledged'; text = 'running 100 min, expected 90 min' }
+        )
+        $s = Get-OfficeSummary -OfficeRoot (New-Office) -WatchdogSummaryPath $path -Now $script:Now
+        $brief = Format-OfficeBrief -Summary $s
+        $brief.Context | Should -Contain 'Watchdog (shadow mode, nothing was stopped): 2 open incident(s); details with `pwsh -NoProfile -File scripts/watchdog.ps1 report`.'
+        $brief.Context | Should -Contain '- INC-00002 R04 WARNING (40): a-1 builder: the same error 5x since the last progress (assertion)'
+        $brief.Context | Should -Contain '- INC-00001 R08 NORMAL (40): a-1 builder: running 100 min, expected 90 min [acknowledged]'
+        $brief.Display | Should -Contain '  - INC-00002 R04 WARNING (40): a-1 builder: the same error 5x since the last progress (assertion)'
+        $brief.Context -join "`n" | Should -Not -Match 'not watching'
+    }
+
+    It 'says when the last pass is old, and when the file cannot be read' {
+        $s = Get-OfficeSummary -OfficeRoot (New-Office) -WatchdogSummaryPath (Write-Summary '2026-12-21T05:40:00Z' @()) -Now $script:Now
+        $text = (Format-OfficeBrief -Summary $s).Context -join "`n"
+        $text | Should -Match 'Watchdog: last pass 30 min ago .*it is not watching now\. Start it with `pwsh -NoProfile -File scripts/watchdog.ps1 watch`'
+        $text | Should -Not -Match 'open incident'
+        $bad = Join-Path $TestDrive 'bad.json'
+        Set-Content -LiteralPath $bad -Value '{ not json'
+        $text = (Format-OfficeBrief -Summary (Get-OfficeSummary -OfficeRoot (New-Office) -WatchdogSummaryPath $bad -Now $script:Now)).Context -join "`n"
+        $text | Should -Match 'Watchdog: summary.json could not be read'
+    }
+}
+
+Describe 'Stop-OfficeWorkItem on work items never built' {
+    BeforeAll {
+        function Set-TestStatus([string]$Root, [string]$Id, [hashtable]$Fields) {
+            $path = Join-Path $Root 'work' $Id 'status.json'
+            $s = Get-Content -Raw -Encoding utf8 $path | ConvertFrom-Json -AsHashtable
+            foreach ($k in $Fields.Keys) { $s[$k] = $Fields[$k] }
+            [IO.File]::WriteAllText($path, ($s | ConvertTo-Json -Depth 10), [Text.UTF8Encoding]::new($false))
+        }
+        function Get-TestThread([string]$Root, [string]$Id) { Get-Content -Raw -Encoding utf8 (Join-Path $Root 'work' $Id 'thread.md') }
+    }
+
+    It 'abandons a <Path> item, keeps its state and says so in the thread' -ForEach @(
+        @{ Path = 'NEW'; States = @(); State = 'NEW'; Body = 'Abandoned while NEW; it will not be briefed, planned or built\. issue closed' }
+        @{ Path = 'BRIEFED'; States = @('BRIEFED'); State = 'BRIEFED'; Body = 'Abandoned while BRIEFED; it will not be briefed, planned or built\. issue closed' }
+        @{ Path = 'PLANNED'; States = @('BRIEFED', 'PLANNED'); State = 'PLANNED'; Body = 'Abandoned while PLANNED; it will not' }
+        @{ Path = 'BLOCKED from BRIEFED'; States = @('BRIEFED', 'BLOCKED'); State = 'BLOCKED'; Body = 'Abandoned while BLOCKED \(was BRIEFED\); it will not' }
+        @{ Path = 'BLOCKED from NEW'; States = @('BLOCKED'); State = 'BLOCKED'; Body = 'Abandoned while BLOCKED \(was NEW\); it will not' }
+    ) {
+        $root = New-Office
+        $id = (Register-Test $root).id
+        if ($States.Count) { Move-Test $root $id $States }
+        $r = Stop-OfficeWorkItem -OfficeRoot $root -Id $id -Note 'issue closed' -Now $script:T0
+        $r.State | Should -Be $State
+        $r.AbandonedAt | Should -Not -BeNullOrEmpty
+        (Get-OfficeWorkItem -OfficeRoot $root -Id $id).state | Should -Be $State
+        Get-TestThread $root $id | Should -Match $Body
+    }
+
+    It 'still refuses a <State> item' -ForEach @(
+        @{ State = 'BUILDING'; States = @('BRIEFED', 'PLANNED', 'BUILDING') }
+        @{ State = 'TESTING'; States = @('BRIEFED', 'PLANNED', 'BUILDING', 'TESTING') }
+        @{ State = 'READY'; States = @('BRIEFED', 'PLANNED', 'BUILDING', 'REVIEW', 'READY') }
+        @{ State = 'DELIVERED'; States = @('BRIEFED', 'PLANNED', 'BUILDING', 'REVIEW', 'READY', 'DELIVERED') }
+        @{ State = 'BLOCKED from BUILDING'; States = @('BRIEFED', 'PLANNED', 'BUILDING', 'BLOCKED') }
+    ) {
+        $root = New-Office
+        $id = (Register-Test $root).id
+        Move-Test $root $id $States
+        { Stop-OfficeWorkItem -OfficeRoot $root -Id $id -Now $script:T0 } | Should -Throw '*Only a PARKED work item, or one never built*'
+        (Get-OfficeWorkItem -OfficeRoot $root -Id $id)['abandonedAt'] | Should -BeNullOrEmpty
+    }
+
+    It 'refuses a PLANNED item with a pending decision' {
+        $root = New-Office
+        $id = (Register-Test $root).id
+        Move-Test $root $id 'BRIEFED', 'PLANNED'
+        $null = Set-OfficeWorkItemPendingDecision -OfficeRoot $root -Id $id -DecisionId 1
+        { Stop-OfficeWorkItem -OfficeRoot $root -Id $id -Now $script:T0 } | Should -Throw '*rule on it first*'
+    }
+
+    It 'refuses while a recorded worktree still exists' {
+        $root = New-Office
+        $id = (Register-Test $root).id
+        Move-Test $root $id 'BRIEFED'
+        $wt = Join-Path $root 'wt'
+        New-Item -ItemType Directory -Path $wt | Out-Null
+        Set-TestStatus $root $id @{ build = @{ worktree = $wt } }
+        { Stop-OfficeWorkItem -OfficeRoot $root -Id $id -Now $script:T0 } | Should -Throw '*still exists*'
+    }
+
+    It 'refuses a second abandon, and the item no longer changes state or takes Intake, plan or G1 results' {
+        $root = New-Office
+        $id = (Register-Test $root).id
+        Move-Test $root $id 'BRIEFED', 'PLANNED'
+        $null = Stop-OfficeWorkItem -OfficeRoot $root -Id $id -Now $script:T0
+        { Stop-OfficeWorkItem -OfficeRoot $root -Id $id -Now $script:T0 } | Should -Throw '*already abandoned*'
+        { Set-OfficeWorkItemState -OfficeRoot $root -Id $id -State 'PARKED' -Now $script:T0 } | Should -Throw '*was abandoned*'
+        $cfg = @{ workspaceRoot = $root; maxActiveBuilds = 1; projects = @() }
+        { Request-OfficeG1 -OfficeRoot $root -Id $id -Config $cfg -Now $script:T0 } | Should -Throw '*was abandoned*'
+        { Complete-OfficeIntake -OfficeRoot $root -Id $id -ReplyText 'x' -Now $script:T0 } | Should -Throw '*was abandoned*'
+        { Complete-OfficePlan -OfficeRoot $root -Id $id -ReplyText 'x' -Config $cfg -Now $script:T0 } | Should -Throw '*was abandoned*'
+        Test-Path (Join-Path $root 'work' $id 'decisions') | Should -BeFalse
+    }
 }
 
 Describe 'Get-AgentOutcome (T7, SPEC §3.2 contract)' {
@@ -486,7 +624,7 @@ Describe 'Get-AgentOutcome (T7, SPEC §3.2 contract)' {
         $o = Get-AgentOutcome -Text (Read-Fixture 'done.md')
         $o.Valid | Should -BeTrue
         $o.Outcome | Should -Be 'done'
-        $o.Summary | Should -Be 'brief 完成：STAGING 匯出需確認 nightly export 排程'
+        $o.Summary | Should -Be 'brief 完成：PROD 配額需確認 node19 quota 門檻值'
         $o.Next | Should -Be @('builder')
     }
 
@@ -591,18 +729,18 @@ Describe 'Get-AgentOutcome (T7, SPEC §3.2 contract)' {
 
 Describe 'ConvertFrom-OfficeWorkItemRef (T7)' {
     BeforeAll {
-        $script:Assigned = @('acme/SupportDesk#348', 'acme/SupportDesk#422', 'tools/portal/portal#407',
-            'tools/rpa/ssl-monitor#12', 'other/portal#3')
+        $script:Assigned = @('acme/SupportDesk#348', 'acme/SupportDesk#422', 'corp/portal/portal#407',
+            'corp/ops/log-rotator#12', 'other/portal#3')
     }
 
     It 'reads <Ref>' -ForEach @(
         @{ Ref = 'acme/SupportDesk#348'; P = 'acme/SupportDesk'; I = 348 }
-        @{ Ref = ' tools/portal/portal#407 '; P = 'tools/portal/portal'; I = 407 }
+        @{ Ref = ' corp/portal/portal#407 '; P = 'corp/portal/portal'; I = 407 }
         @{ Ref = 'https://gitlab.example.com/acme/SupportDesk/-/work_items/348'; P = 'acme/SupportDesk'; I = 348 }
-        @{ Ref = 'https://gitlab.example.com/tools/rpa/ssl-monitor/-/issues/12#note_5'; P = 'tools/rpa/ssl-monitor'; I = 12 }
+        @{ Ref = 'https://gitlab.example.com/corp/ops/log-rotator/-/issues/12#note_5'; P = 'corp/ops/log-rotator'; I = 12 }
         @{ Ref = 'SupportDesk#348'; P = 'acme/SupportDesk'; I = 348 }
         @{ Ref = 'supportdesk#999'; P = 'acme/SupportDesk'; I = 999 }
-        @{ Ref = 'ssl-monitor#12'; P = 'tools/rpa/ssl-monitor'; I = 12 }
+        @{ Ref = 'log-rotator#12'; P = 'corp/ops/log-rotator'; I = 12 }
     ) {
         $r = ConvertFrom-OfficeWorkItemRef -Ref $Ref -AssignedReferences $script:Assigned
         $r.ProjectPath | Should -Be $P
@@ -657,13 +795,13 @@ Describe 'Initialize-OfficeProjectRepo (T7)' {
     }
 
     It 'clones an unregistered project into repos\<namespace>\<project> with glab repo clone' {
-        $r = Initialize-OfficeProjectRepo -Config $script:Cfg2 -ProjectPath 'tools/rpa/ssl-monitor' -GitLabHost 'gitlab.example'
-        $expected = Join-Path $script:Ws 'repos' 'tools' 'rpa' 'ssl-monitor'
+        $r = Initialize-OfficeProjectRepo -Config $script:Cfg2 -ProjectPath 'corp/ops/log-rotator' -GitLabHost 'gitlab.example'
+        $expected = Join-Path $script:Ws 'repos' 'corp' 'ops' 'log-rotator'
         $r.Registered | Should -BeFalse
         $r.Cloned | Should -BeTrue
         $r.RepoPath | Should -Be $expected
         Should -Invoke -ModuleName Office glab -Times 1 -Exactly -ParameterFilter {
-            $args[0] -eq 'repo' -and $args[1] -eq 'clone' -and $args[2] -eq 'tools/rpa/ssl-monitor' -and $args[3] -eq $expected
+            $args[0] -eq 'repo' -and $args[1] -eq 'clone' -and $args[2] -eq 'corp/ops/log-rotator' -and $args[3] -eq $expected
         }
         $global:HuddleTestCloneHost | Should -Be 'gitlab.example'
     }

@@ -8,6 +8,11 @@
 #   round-limit (G2 from /huddle-build): 1 one more automatic round, 2 park.
 #   base-moved (G2 from /huddle-build, T15c): 1 re-plan on the new base (BUILDING -> BRIEFED; run
 #       /huddle-take again), 2 keep the plan (the worktree starts from the new base), 3 park.
+#   manual-test (G2 from autopilot, T28): 1 the manual test passed (recorded for the READY head, so the
+#       build may be delivered), 2 it did not (stays READY, held back from autopilot until a rework),
+#       3 park.
+#   autopilot-stop (G2 from autopilot, T32): 1 I deliver it myself, 2 rework (both keep it READY and hold
+#       this build back from autopilot), 3 park.
 #   g1 (G1 from /huddle-take): option 1 saves the approved project-profile.json to config/office.json
 #       (only when the project needs settings) and moves PLANNED -> BUILDING; `builder` is then the
 #       input for the Builder's analysis-comment run. Option 2 keeps it PLANNED for a revised plan,
@@ -43,6 +48,12 @@ try {
     elseif ($d.kind -cmatch '^(divergence-(tester|security|reviewer)|round-limit|base-moved)$') {
         $option = (Invoke-OfficeG2Ruling -OfficeRoot $OfficeRoot -Id $Id -DecisionId $DecisionId -Choice $Choice -Note $Note).Option
     }
+    elseif ($d.kind -ceq 'autopilot-stop') {
+        $option = (Invoke-OfficeAutopilotStopRuling -OfficeRoot $OfficeRoot -Id $Id -DecisionId $DecisionId -Choice $Choice -Note $Note).Option
+    }
+    elseif ($d.kind -ceq 'manual-test') {
+        $option = (Invoke-OfficeManualTestRuling -OfficeRoot $OfficeRoot -Id $Id -DecisionId $DecisionId -Choice $Choice -Note $Note).Option
+    }
     else {
         $option = Resolve-OfficeDecision -OfficeRoot $OfficeRoot -Id $Id -DecisionId $DecisionId -Choice $Choice -Note $Note
         if ($d.kind -ceq 'issue-changed' -and $Choice -eq 2) {
@@ -58,5 +69,6 @@ try {
 catch {
     $out = [ordered]@{ ok = $false; error = $_.Exception.Message }
 }
+if (Get-Command Sync-OfficeVault -ErrorAction Ignore) { Sync-OfficeVault -OfficeRoot $OfficeRoot }   # SPEC §3.15
 $out | ConvertTo-Json -Depth 5
 exit 0

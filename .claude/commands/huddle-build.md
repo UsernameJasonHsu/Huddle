@@ -18,14 +18,33 @@ worktree and never pushes or posts anything.
      `base-moved`, go to step 4 with it; otherwise report the decision and stop (it belongs to another
      command, e.g. an `issue-changed` G2 from `/huddle-tick`).
    - `action: blocked`: say which agent blocked it and the `reason`; tell me I can run
-     `/huddle-build <ref> resume` once it is sorted out. Stop.
-   - `action: ready`: summarize (step 5), then say `/huddle-deliver <ref>` opens the MR. Stop.
+     `/huddle-build <ref> resume` once it is sorted out. When the Builder blocked on a rework I asked
+     for, also say I can change it or withdraw it: only when I ask, run
+     `pwsh -NoProfile -File scripts/rework.ps1 -Ref "<ref>" -Note "<the new items, one line>"` (back to
+     BUILDING with the new note; start this command again) or
+     `pwsh -NoProfile -File scripts/rework.ps1 -Ref "<ref>" -Withdraw` (back to READY). Do not pass a
+     changed rework through `thread.md`; the Builder follows only the ruling's note. Stop.
+   - `action: ready`: run `pwsh -NoProfile -File scripts/preview.ps1 -Id <id>` (starts the project's
+     `commands.preview` from the worktree; `action: none` when the project has none). Summarize (step 5);
+     when the preview started, give its `url` and say it runs the worktree's build (not my own clone or
+     another port), and that the MR's verification steps are the checklist. A failed start is reported
+     in one line and does not stop anything. Then say `/huddle-deliver <ref>` opens the MR. Stop.
      Only when I then ask to have items of the reports fixed before delivery (Reviewer 建議, Security
      low findings), run `pwsh -NoProfile -File scripts/rework.ps1 -Ref "<ref>" -Note "<the items, one line>"`
      and start this command again; never run it on your own. Only when I ask for another branch name,
      run `pwsh -NoProfile -File scripts/rename-branch.ps1 -Ref "<ref>" -Branch "<name>"` while no agent
      is working on the item.
    - `action: none`: report the `reason` and current state. Stop.
+   **Baseline (SPEC §3.12, T25).** When the agent is the Builder and `testRuns` is empty in round 0, or
+   after a `resume` (the test command may have been fixed), or when the agent is the Builder or the
+   Tester and `baseline.recorded` is false (the branch merged the base branch, so `worktree.diffBase`
+   moved and has no baseline yet), first start
+   `pwsh -NoProfile -File scripts/run-tests.ps1 -Id <id> -Baseline` with the Bash tool in the background
+   (`run_in_background`), then dispatch the agent at once; do not wait for it. It runs `commands.test`
+   at the base in a throwaway worktree and is reused for the same base and command, so starting it
+   again costs nothing. When it finishes, read its JSON: a part with `status: not-run` means the test
+   command itself does not work; tell me right away (part name, last lines of its `log`) without
+   stopping the loop. `loop-complete.ps1` then blocks the item when the Builder is done.
 2. Dispatch the agent named in `agent` (`builder`, `tester`, `security` or `reviewer`) with the Agent
    tool, giving it the full JSON from step 1 and nothing else. Save its final reply **verbatim** with the
    Write tool to `replyFile`. Run
@@ -59,7 +78,7 @@ worktree and never pushes or posts anything.
      `/huddle-take <ref>` for the new plan and G1. Stop.
    - Otherwise go back to step 1 (the loop continues: the Builder fixes, or the next agent runs).
 5. When the loop stops at READY (or you stop for another reason), summarize: the commits on the branch
-   (`git -C <worktree.path> log --oneline <worktree.baseCommit>..HEAD`), the last `test-report.md` 結果,
+   (`git -C <worktree.path> log --oneline <worktree.diffBase>..HEAD`), the last `test-report.md` 結果,
    every finding in the last `security-report.md`, every item in the last `review-report.md`, and any
    waivers. Do not paste whole reports unless I ask.
 

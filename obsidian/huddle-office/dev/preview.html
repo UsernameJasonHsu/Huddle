@@ -1,0 +1,50 @@
+<!doctype html>
+<!-- Draws the office outside Obsidian with made-up items, to look at the scene while changing it.
+     Open with ?step=N to start N steps in; the buttons walk through a handoff, a return and a bubble. -->
+<html lang="zh-Hant"><head><meta charset="utf-8"><title>Huddle office preview</title>
+<link rel="stylesheet" href="../styles.css">
+<style>html,body{margin:0;height:100%;background:#1e1f22;color:#dcddde;font-family:system-ui,sans-serif}
+#bar{position:fixed;right:8px;bottom:8px;z-index:99;display:flex;gap:6px}#host{width:100vw;height:100vh}</style></head>
+<body><div id="host"></div><div id="bar"><button id="next">下一步</button><span id="at"></span></div>
+<script>var module = { exports: {} }; function require(n) { if (n === 'obsidian') throw new Error('none'); return {} }</script>
+<script src="../main.js"></script>
+<script>
+const HuddleOffice = module.exports
+const live = (role, action, target, o = {}) => ({ role, status: 'working', action, target, isDebugging: false, minutes: 3, background: null, ...o })
+// References as long as the real ones: a short made-up one hid a clipped folder once.
+const PROJECTS = ['SupportDesk', 'inv-payment-ingest', 'portal']
+const item = (n, state, room, o = {}) => ({ id: 'demo-' + n, project: PROJECTS[n % 3], num: '#' + (650 + n), ref: PROJECTS[n % 3] + '#' + (650 + n), title: '示範案件 ' + n, state, round: 0, pending: null, room, live: null, said: null, ...o })
+const steps = [
+  [item(1, 'BUILDING', 'builder', { live: live('builder', '寫程式', 'src/search/service.py') }), item(2, 'NEW', 'intake', { live: live('intake', '閱讀', 'issue #2', { minutes: 0 }) }),
+   item(3, 'READY', 'ready'), item(4, 'PARKED', 'parked'), item(5, 'PLANNED', 'office', { pending: 1 }), item(6, 'BLOCKED', 'office'), item(7, 'BUILDING', 'builder')],
+  [item(1, 'TESTING', 'tester', { live: live('tester', '等待', '全量測試', { minutes: 12, background: { action: '測試中', target: '全量測試', minutes: 12, expected: 40 } }), said: { key: 'a', from: 'builder', to: 'office-manager', kind: 'done', text: 'T1 到 T3 已 commit，快速驗證通過' } }),
+   item(2, 'BRIEFED', 'builder', { live: live('builder', '搜尋', 'Get-Range') }), item(3, 'READY', 'ready'), item(4, 'PARKED', 'parked'), item(5, 'PLANNED', 'office', { pending: 1 }), item(6, 'BLOCKED', 'office'), item(7, 'BUILDING', 'builder')],
+  [item(1, 'SEC_REVIEW', 'security', { live: live('security', '閱讀', 'backend/app/routers/search.py', { background: { action: '執行', target: 'npm run build', minutes: 3, expected: null } }) }), item(2, 'BRIEFED', 'builder', { live: live('builder', '執行', 'npm run typecheck', { isDebugging: true, minutes: 7 }) }),
+   item(3, 'READY', 'ready'), item(4, 'PARKED', 'parked'), item(5, 'BUILDING', 'builder'), item(6, 'BLOCKED', 'office'), item(7, 'BUILDING', 'builder')],
+  [item(1, 'REVIEW', 'reviewer', { live: live('reviewer', '等待', '背景工作的結果', { minutes: 2 }) }), item(2, 'BRIEFED', 'builder'),
+   item(3, 'READY', 'ready'), item(4, 'PARKED', 'parked'), item(5, 'BUILDING', 'builder'), item(6, 'BLOCKED', 'office'), item(7, 'BUILDING', 'builder')],
+  [item(1, 'BUILDING', 'builder', { round: 1, live: live('builder', '寫程式', 'tests/test_search.py', { minutes: 0 }), said: { key: 'b', from: 'reviewer', to: 'builder', kind: 'objection', text: '必須修 1 項：兩個項目的順序顛倒' } }), item(2, 'BRIEFED', 'builder'),
+   item(4, 'PARKED', 'parked'), item(5, 'BUILDING', 'builder'), item(6, 'BLOCKED', 'office'), item(7, 'BUILDING', 'builder')],
+]
+// ?flat shows the flat view; the 立體 / 平面 button switches, as in Obsidian.
+const scene = new HuddleOffice.Scene(document.getElementById('host'), { openItem: id => console.log('item', id), openAgent: n => console.log('agent', n), openThree: () => { location.href = 'three-preview.html' } }, !new URLSearchParams(location.search).has('flat'))
+addEventListener('resize', () => scene.fit())
+let at = 0
+const session = (n, topic, kept, dropped) => ({ id: 'team/2026-12-2' + n + '-' + topic, isSession: true, room: 'meeting', project: topic, num: '12-2' + n, ref: '團隊討論 2026-12-2' + n, title: topic, state: '成立 ' + kept + ' · 推翻 ' + dropped, round: 0, pending: null, live: null, said: null })
+const SESSIONS = [session(2, '評估交付後照顧的角色', 2, 1), session(1, '清單少幾筆的原因', 3, 2), session(0, '審 SPEC 的關卡規則', 5, 0), session(0, '比較三種同步做法', 4, 1)].map((s, i) => ({ ...s, id: s.id + i, seats: i ? [] : [{ name: 'architect', role: 'team-architect' }, { name: 'skeptic', role: 'team-skeptic' }, { name: 'advocate', role: 'team-advocate' }, { name: 'security', role: 'team-security' }] }))
+const mate = (name, status, action, target) => ({ name, role: 'team-' + name, status, action, target, minutes: 2 })
+const TEAMS = [
+  { members: [mate('architect', 'working', '閱讀', 'docs/SPEC.md'), mate('skeptic', 'working', '搜尋', 'maxAutoRounds'), mate('verifier', 'working', '測試中', 'node --test')], said: null },
+  { members: [mate('architect', 'idle', '', ''), mate('skeptic', 'working', '討論', '→ architect'), mate('verifier', 'working', '執行', 'git log')], said: { key: 'm1', from: 'skeptic', to: 'architect', text: 'SPEC.md:140 寫的和你說的不一樣' } },
+  { members: [mate('architect', 'working', '討論', '→ skeptic'), mate('skeptic', 'idle', '', ''), mate('verifier', 'idle', '', '')], said: { key: 'm2', from: 'architect', to: 'skeptic', text: '你是對的，我撤回 F2' } },
+]
+const isLive = new URLSearchParams(location.search).has('live')
+const team = () => (isLive ? { id: 'demo', topic: '審 SPEC 的關卡規則', ...TEAMS[at % TEAMS.length] } : null)
+const show = () => { scene.update({ items: [...steps[at], ...SESSIONS], team: team(), error: null }); document.getElementById('at').textContent = (at + 1) + ' / ' + steps.length }
+document.getElementById('next').onclick = () => { at = (at + 1) % steps.length; show() }
+show()
+// ?step=N walks there one step at a time, as far apart as two polls of the real view.
+let want = Number(new URLSearchParams(location.search).get('step') || 0)
+const walk = () => { if (want-- > 0) { at = (at + 1) % steps.length; show(); setTimeout(walk, 2600) } }
+setTimeout(walk, 300)
+</script></body></html>

@@ -197,7 +197,7 @@ Describe 'New-OfficeWorktree' {
 
     It 'uses huddle/iid alone for a title without ASCII letters or digits' {
         $f = New-Fixture
-        (New-OfficeWorktree -Config $f.Config -ProjectPath 'grp/proj' -Iid 12 -Title '確認匯出狀態').Branch | Should -Be 'huddle/12'
+        (New-OfficeWorktree -Config $f.Config -ProjectPath 'grp/proj' -Iid 12 -Title '確認配額狀態').Branch | Should -Be 'huddle/12'
     }
 }
 

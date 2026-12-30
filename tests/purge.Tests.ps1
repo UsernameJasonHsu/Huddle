@@ -192,3 +192,30 @@ Describe 'Invoke-OfficePurge' {
         Test-Path (WorkDir $f) | Should -BeTrue
     }
 }
+
+Describe 'Invoke-OfficePurge: baselines (T25)' {
+    It 'deletes old baseline records with their files, keeps new ones and running ones' {
+        $root = Join-Path $TestDrive "bl-$([guid]::NewGuid().ToString('N').Substring(0, 6))"
+        $office = Join-Path $root 'office'; New-Item -ItemType Directory -Path (Join-Path $office 'work') -Force | Out-Null
+        $dir = Join-Path $root 'ws' 'baselines'; New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        foreach ($n in 'g-p-aaaaaaaa', 'g-p-bbbbbbbb', 'g-p-cccccccc') {
+            Set-Content -LiteralPath (Join-Path $dir "$n.json") -Value '{}'
+            Set-Content -LiteralPath (Join-Path $dir "$n-all.log") -Value 'log'
+            New-Item -ItemType Directory -Path (Join-Path $dir "$n-junit") | Out-Null
+        }
+        (Get-Item (Join-Path $dir 'g-p-aaaaaaaa.json')).LastWriteTime = $script:Now.AddDays(-40)
+        (Get-Item (Join-Path $dir 'g-p-cccccccc.json')).LastWriteTime = $script:Now.AddDays(-40)
+        New-Item -ItemType Directory -Path (Join-Path $dir 'g-p-cccccccc') | Out-Null
+        (Get-Item (Join-Path $dir 'g-p-bbbbbbbb.json')).LastWriteTime = $script:Now.AddDays(-2)
+        $cfg = @{ workspaceRoot = (Join-Path $root 'ws'); retentionDays = 30 }
+        $dry = @(Invoke-OfficePurge -OfficeRoot $office -Config $cfg -DryRun -Now $script:Now | ForEach-Object { $_ })
+        ($dry | Where-Object { $_.reference -eq 'g-p-aaaaaaaa' }).result | Should -Be 'would-purge'
+        Test-Path (Join-Path $dir 'g-p-aaaaaaaa.json') | Should -BeTrue
+        $rows = @(Invoke-OfficePurge -OfficeRoot $office -Config $cfg -Now $script:Now | ForEach-Object { $_ })
+        ($rows | Where-Object { $_.reference -eq 'g-p-aaaaaaaa' }).result | Should -Be 'purged'
+        ($rows | Where-Object { $_.reference -eq 'g-p-bbbbbbbb' }).result | Should -Be 'kept'
+        ($rows | Where-Object { $_.reference -eq 'g-p-cccccccc' }).result | Should -Be 'skipped'
+        @(Get-ChildItem $dir -Name | Where-Object { $_ -like 'g-p-aaaaaaaa*' }).Count | Should -Be 0
+        Test-Path (Join-Path $dir 'g-p-bbbbbbbb-all.log') | Should -BeTrue
+    }
+}

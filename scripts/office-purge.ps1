@@ -1,7 +1,8 @@
 # Retention pass by hand (T17, SPEC §3.7); /huddle-tick runs the same thing. Purges work items that have
 # been DELIVERED for `retentionDays` or more: removes the worktree, deletes the local branch when a copy
 # exists on origin (or origin/<baseBranch> already contains it), deletes office/work/<id>/. A worktree
-# with uncommitted changes is skipped and the item keeps a warning that /huddle shows. Local only
+# with uncommitted changes, or an item whose page cannot be written to the configured Obsidian vault
+# (SPEC §3.15), is skipped and the item keeps a warning that /huddle shows. Local only
 # (`git ls-remote` / `git fetch` are reads). Outcomes go to office/purge.log. Prints JSON:
 #   { ok, dryRun, items: [ { id, reference, deliveredAt, ageDays, result: kept|skipped|would-purge|purged, reason } ] }
 #   -DryRun  reports what would happen and changes nothing (no log, no warning).

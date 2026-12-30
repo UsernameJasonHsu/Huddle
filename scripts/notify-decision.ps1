@@ -1,5 +1,7 @@
 # Pushes a Teams card for each Huddle decision that is waiting for me (SPEC §3.4): the pending G1, G2
-# or Clarify decision of a work item, or a work item that is BLOCKED on a question.
+# or Clarify decision of a work item, or a work item that is BLOCKED on a question. Decisions autopilot
+# stopped on are labelled 'Autopilot stop', and an MR autopilot opened gets a notice card with only its
+# number (SPEC §3.14, T31).
 #
 # This is the one outward write that runs without a G3 prompt: .claude/settings.json allows exactly
 # "pwsh -NoProfile -File scripts/notify-decision.ps1" (no arguments). The script therefore takes no
@@ -46,7 +48,7 @@ try {
                             type      = 'AdaptiveCard'
                             version   = '1.4'
                             body      = @(
-                                @{ type = 'TextBlock'; text = 'Huddle: a decision is waiting for you'; weight = 'Bolder'; size = 'Medium' }
+                                @{ type = 'TextBlock'; text = $(if ($n.Kind -ceq 'notice') { 'Huddle: autopilot opened an MR' } else { 'Huddle: a decision is waiting for you' }); weight = 'Bolder'; size = 'Medium' }
                                 @{ type = 'TextBlock'; text = "$($n.Reference) · $($n.Gate)"; wrap = $true }
                                 @{ type = 'TextBlock'; text = $n.Summary; wrap = $true }
                             )

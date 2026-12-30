@@ -11,7 +11,7 @@ BeforeAll {
     $script:Utf8 = [Text.UTF8Encoding]::new($false)
     $script:Id = 'grp-proj-7'
     $script:Head = 'a' * 40
-    $script:A1 = '> 🤖 本內容由 AI 撰寫，經開發者確認'
+    $script:A1 = '> 🤖 AI 起草，開發者已確認'
 
     # A work item in READY with a build record (written directly: these tests do not run the loop).
     function New-Fixture([string]$State = 'READY') {
@@ -150,7 +150,7 @@ Describe 'Complete-OfficeMrDraft' {
         $null = Prep $f
         (Complete $f (Reply (Draft -Body "## 說明`nx`n`nCloses #7"))).Problems -join ';' | Should -Match 'must start with the line'
         (Complete $f (Reply (Draft -Body "## 說明`n$script:A1`n`nCloses #7"))).Problems -join ';' | Should -Match 'must start with the line'
-        (Complete $f (Reply (Draft -Body "> 🤖 本內容由 AI 撰寫`n`nCloses #7"))).Problems -join ';' | Should -Match 'must start with the line'
+        (Complete $f (Reply (Draft -Body "> 🤖 AI 起草`n`nCloses #7"))).Problems -join ';' | Should -Match 'must start with the line'
     }
 
     It 'requires Closes #<iid>' {
@@ -267,6 +267,62 @@ Describe 'Huddle delivery reads (GitLab mocked)' {
         $in.availableLabels | Should -Be @('type::bug', 'severity::high')
         $in.gitlabHost | Should -Be 'gitlab.example.invalid'
         Should -Invoke -ModuleName Huddle Invoke-GitLabApi -Times 2 -Exactly
+    }
+
+    It 'prep reads no issue and gives no Jira check without jiraHost' {
+        $f = New-Fixture
+        Mock -ModuleName Huddle Invoke-GitLabApi {
+            if ($Endpoint -like '*/labels?*') { return , @() }
+            if ($Endpoint -like '*/merge_requests?*') { return , @() }
+            throw "unexpected endpoint $Endpoint"
+        }
+        $in = Invoke-HuddleDeliverPrep -OfficeRoot $f.Office -Id $script:Id -WorkItemConfig $script:Wcfg -OfficeConfig $f.Config -Now $script:T0
+        $in.Contains('jiraWarning') | Should -BeFalse
+        $in.Contains('jiraLinks') | Should -BeFalse
+    }
+
+    Context 'Jira link check (jiraHost set)' {
+        BeforeAll { $script:JiraWcfg = @{ gitlabHost = 'gitlab.example.invalid'; jiraHost = 'jira.example' } }
+
+        It 'lists the linked Jira keys and gives no warning' {
+            $f = New-Fixture
+            Mock -ModuleName Huddle Invoke-GitLabApi {
+                if ($Endpoint -like '*/labels?*') { return , @() }
+                if ($Endpoint -like '*/merge_requests?*') { return , @() }
+                if ($Endpoint -like '*/issues/7') { return , @(@{ description = '- Jira：[SUPDEV-7](https://jira.example/browse/SUPDEV-7)' }) }
+                throw "unexpected endpoint $Endpoint"
+            }
+            $in = Invoke-HuddleDeliverPrep -OfficeRoot $f.Office -Id $script:Id -WorkItemConfig $script:JiraWcfg -OfficeConfig $f.Config -Now $script:T0
+            $in.action | Should -Be 'run-agent'
+            $in.jiraLinks | Should -Be @('SUPDEV-7')
+            $in.jiraWarning | Should -BeNullOrEmpty
+        }
+
+        It 'warns, without stopping, when the description only names the key in plain text' {
+            $f = New-Fixture
+            Mock -ModuleName Huddle Invoke-GitLabApi {
+                if ($Endpoint -like '*/labels?*') { return , @() }
+                if ($Endpoint -like '*/merge_requests?*') { return , @() }
+                if ($Endpoint -like '*/issues/7') { return , @(@{ description = 'see SUPDEV-7' }) }
+                throw "unexpected endpoint $Endpoint"
+            }
+            $in = Invoke-HuddleDeliverPrep -OfficeRoot $f.Office -Id $script:Id -WorkItemConfig $script:JiraWcfg -OfficeConfig $f.Config -Now $script:T0
+            $in.action | Should -Be 'run-agent'
+            @($in.jiraLinks) | Should -HaveCount 0
+            $in.jiraWarning | Should -Match 'no Jira link'
+        }
+
+        It 'warns, without stopping, when the issue cannot be read' {
+            $f = New-Fixture
+            Mock -ModuleName Huddle Invoke-GitLabApi {
+                if ($Endpoint -like '*/labels?*') { return , @() }
+                if ($Endpoint -like '*/merge_requests?*') { return , @() }
+                throw 'HTTP 500'
+            }
+            $in = Invoke-HuddleDeliverPrep -OfficeRoot $f.Office -Id $script:Id -WorkItemConfig $script:JiraWcfg -OfficeConfig $f.Config -Now $script:T0
+            $in.action | Should -Be 'run-agent'
+            $in.jiraWarning | Should -Match 'Could not read the issue description'
+        }
     }
 
     It 'complete reads the MR and the issue, then records the delivery' {

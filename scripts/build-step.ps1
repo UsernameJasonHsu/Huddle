@@ -3,10 +3,11 @@
 # (`git fetch origin <baseBranch>` first, a read from GitLab). Dispatches nothing. Prints JSON:
 #   { ok, action, reason, agent, mode, id, workDir, replyFile, state, round, maxAutoRounds, pendingDecision,
 #     project, iid, title, webUrl, planPath, briefPath, threadPath, repoPath,
-#     worktree: { path, branch, baseCommit, head }, commands: { build, test }, waivers: [...],
+#     baseBranch, worktree: { path, branch, baseCommit, diffBase, head }, baseline: { base, recorded }, commands: { build, test }, waivers: [...],
 #     feedback: { from, report, ruling } | null (builder; a rework I asked for from READY has from 'user',
 #     the ruling's note and `reports`, all three report paths), reportPath (tester / security / reviewer),
-#     dispute: { count, builderObjection } (tester, when the Builder objected to its last report) }
+#     dispute: { count, builderObjection } (tester, when the Builder objected to its last report),
+#     reviewBaseline: { path } | null (security / reviewer with `reviewBaselinePath` configured, SPEC §3.13) }
 # action: run-agent | ready | blocked | pending-decision | none. maxAutoRounds includes extra rounds
 # allowed at G2; a round over the limit raises that G2 here (pendingDecision).
 # -Ref is 'group/project#iid', 'project#iid', the issue URL, or the office id (e.g. jason-huddle-sandbox-1).
@@ -38,5 +39,6 @@ try {
 catch {
     $out = [ordered]@{ ok = $false; ref = $Ref; error = $_.Exception.Message }
 }
+if (Get-Command Sync-OfficeVault -ErrorAction Ignore) { Sync-OfficeVault -OfficeRoot $OfficeRoot }   # SPEC §3.15
 $out | ConvertTo-Json -Depth 5
 exit 0

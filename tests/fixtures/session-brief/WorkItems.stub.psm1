@@ -4,7 +4,11 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 function Get-WorkItemConfig {
-    @{ gitlabHost = 'gitlab.example'; projectPriority = @('acme/SupportDesk') }
+    $config = @{ gitlabHost = 'gitlab.example'; projectPriority = @('acme/SupportDesk') }
+    if ($env:BRIEF_STUB_JIRA) { $config.jiraHost = 'jira.example' }
+    # Any $env:BRIEF_STUB_PERSONAL value configures personal projects; 'none' does only that.
+    if ($env:BRIEF_STUB_PERSONAL) { $config.personalProjects = @('me/*') }
+    $config
 }
 
 function Get-SortedWorkItems {
@@ -13,18 +17,40 @@ function Get-SortedWorkItems {
         'fail'  { throw 'glab api issues failed (exit 1): stub failure' }
         'empty' { return @() }
         default {
-            @(
+            # $env:BRIEF_STUB_PERSONAL: 'add' appends two items of a personal project (the second has
+            # open MR !4); 'one' appends only the first; 'only' returns just those two; 'none' adds no
+            # item (personal projects are configured, nothing is open in them). Unset: assigned work
+            # only and no personal projects configured, as it always was.
+            $work = @(
                 [pscustomobject]@{
-                    Reference = 'acme/SupportDesk#348'; Title = 'Check staging export | schedule'
+                    Reference = 'acme/SupportDesk#348'; Title = 'Check TEST disk quota | threshold'
                     SeveritySource = 'priority::high (fallback)'; IdleDays = 37; DueDate = $null
                     WebUrl = 'https://gitlab.example/acme/SupportDesk/-/work_items/348'
                 }
                 [pscustomobject]@{
-                    Reference = 'tools/portal/portal#407'; Title = 'Search index'
+                    Reference = 'corp/portal/portal#407'; Title = 'PDF exports'
                     SeveritySource = 'priority::medium (fallback)'; IdleDays = 7; DueDate = '2026-12-01'
-                    WebUrl = 'https://gitlab.example/tools/portal/portal/-/work_items/407'
+                    WebUrl = 'https://gitlab.example/corp/portal/portal/-/work_items/407'
                 }
             )
+            $personal = @(
+                [pscustomobject]@{
+                    Reference = 'me/sandbox#5'; Title = 'Median | helper'; Lane = 'personal'
+                    SeveritySource = 'unset'; IdleDays = 2; DueDate = $null
+                    WebUrl = 'https://gitlab.example/me/sandbox/-/work_items/5'
+                }
+                [pscustomobject]@{
+                    Reference = 'me/sandbox#6'; Title = 'Variance'; Lane = 'personal'
+                    SeveritySource = 'unset'; IdleDays = 1; DueDate = $null
+                    WebUrl = 'https://gitlab.example/me/sandbox/-/work_items/6'
+                }
+            )
+            switch ($env:BRIEF_STUB_PERSONAL) {
+                'add'   { @($work) + @($personal) }
+                'one'   { @($work) + @($personal[0]) }
+                'only'  { $personal }
+                default { $work }
+            }
         }
     }
 }
@@ -39,11 +65,14 @@ function Get-WorkItemOpenMrs {
     $map = @{}
     $errors = @()
     $mr573 = [pscustomobject]@{ Iid = 573; WebUrl = 'https://gitlab.example/acme/SupportDesk/-/merge_requests/573'; Draft = $false }
-    $mr514 = [pscustomobject]@{ Iid = 514; WebUrl = 'https://gitlab.example/tools/portal/portal/-/merge_requests/514'; Draft = $true }
+    $mr514 = [pscustomobject]@{ Iid = 514; WebUrl = 'https://gitlab.example/corp/portal/portal/-/merge_requests/514'; Draft = $true }
     switch ($env:BRIEF_STUB_OPENMR) {
         '348'   { $map['acme/SupportDesk#348'] = @($mr573) }
-        'all'   { $map['acme/SupportDesk#348'] = @($mr573); $map['tools/portal/portal#407'] = @($mr514) }
-        'error' { $errors = @('tools/portal/portal#407') }
+        'all'   { $map['acme/SupportDesk#348'] = @($mr573); $map['corp/portal/portal#407'] = @($mr514) }
+        'error' { $errors = @('corp/portal/portal#407') }
+    }
+    if ($env:BRIEF_STUB_PERSONAL -and $env:BRIEF_STUB_PERSONAL -cne 'none') {
+        $map['me/sandbox#6'] = @([pscustomobject]@{ Iid = 4; WebUrl = 'https://gitlab.example/me/sandbox/-/merge_requests/4'; Draft = $false })
     }
     [pscustomobject]@{ Map = $map; Errors = $errors }
 }
@@ -58,4 +87,38 @@ function Invoke-GitLabApi {
     throw "glab api $Endpoint failed (exit 1): stub failure"
 }
 
-Export-ModuleMember -Function Get-WorkItemConfig, Get-SortedWorkItems, Invoke-GitLabApi, Get-WorkItemOpenMrs
+# Jira issues assigned to me. $env:BRIEF_STUB_JIRA:
+#   'issues' two issues of three matching; SUPDEV-9 has no work item
+#   'empty'  configured, nothing assigned
+#   'error'  the read fails
+#   unset    Jira is not configured (Get-WorkItemConfig has no jiraHost), so nothing is shown
+function Get-JiraAssignedIssues {
+    param([hashtable]$Config)
+    $r = [ordered]@{ Configured = $true; Host = 'jira.example'; Issues = @(); Total = 0; Error = $null }
+    switch ($env:BRIEF_STUB_JIRA) {
+        'issues' {
+            $r.Issues = @(
+                [pscustomobject]@{
+                    Key = 'SUPDEV-7'; Title = 'Quota | check'; Status = 'In Progress'; Priority = 'High'
+                    DueDate = $null; IdleDays = 2; WebUrl = 'https://jira.example/browse/SUPDEV-7'
+                }
+                [pscustomobject]@{
+                    Key = 'SUPDEV-9'; Title = 'Report export'; Status = 'Open'; Priority = 'Medium'
+                    DueDate = '2026-12-05'; IdleDays = 11; WebUrl = 'https://jira.example/browse/SUPDEV-9'
+                }
+            )
+            $r.Total = 3
+        }
+        'error' { $r.Error = 'Environment variable STUB_JIRA_TOKEN is not set (a Jira personal access token).' }
+    }
+    [pscustomobject]$r
+}
+
+function Find-WorkItemForJiraKey {
+    param([string]$Key, [object[]]$Items = @())
+    if ($Key -ceq 'SUPDEV-7') { return 'acme/SupportDesk#348' }
+    $null
+}
+
+Export-ModuleMember -Function Get-WorkItemConfig, Get-SortedWorkItems, Invoke-GitLabApi, Get-WorkItemOpenMrs,
+    Get-JiraAssignedIssues, Find-WorkItemForJiraKey

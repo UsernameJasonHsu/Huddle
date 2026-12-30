@@ -3,5 +3,9 @@ state/
 office/
 # Engine-generated typings for the work-items mod (rewritten on every load)
 .claude/skills/work-items/.claude-plugin/types/
-config/office.json
-config/work-items.json
+
+# Engine-generated typings for the huddle-board mod (rewritten on every load)
+.claude/skills/huddle-board/.claude-plugin/types/
+
+# Python bytecode of the watchdog (SPEC §3.16)
+__pycache__/

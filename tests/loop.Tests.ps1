@@ -123,6 +123,9 @@ Describe 'Get-OfficeLoopInput in BUILDING' {
         $in.worktree.branch | Should -Be 'huddle/7-fix-average'
         Test-Path -LiteralPath (Join-Path $in.worktree.path 'app.txt') | Should -BeTrue
         $in.worktree.baseCommit | Should -Be @(G $f.Origin rev-parse HEAD)[0]
+        # The build record is created in this call; the diff base must not come out empty.
+        $in.worktree.diffBase | Should -Be $in.worktree.baseCommit
+        $in.baseline.base | Should -Be $in.worktree.baseCommit
         $in.commands.test | Should -Be 'pwsh -c test'
         $in.feedback | Should -BeNullOrEmpty
         $in.replyFile | Should -BeLike '*replies*builder-20261109-100000.md'
@@ -130,6 +133,62 @@ Describe 'Get-OfficeLoopInput in BUILDING' {
         $b.worktree | Should -Be $in.worktree.path
         $b.repoSnapshot.branch | Should -Be 'my-work'
         Thread $f | Should -Match 'office-manager → builder · assign'
+    }
+
+    It 'gives the run-tests.ps1 commands and no test runs yet (T23)' {
+        $f = New-Fixture
+        $in = Step $f
+        $in.commands.testFast | Should -BeNullOrEmpty
+        $in.runTests.fast | Should -BeLike "pwsh -NoProfile -File '*run-tests.ps1' -Id '$script:Id' -Tier fast"
+        $in.runTests.full | Should -BeLike "*-Tier full"
+        @($in.testRuns).Count | Should -Be 0
+    }
+
+    It 'lists the test runs saved for the HEAD under test (T23)' {
+        $f = New-Fixture
+        $null = To-Testing $f
+        $head = (Item $f).build.head
+        $runs = Join-Path $f.Office 'work' $script:Id 'test-runs'
+        New-Item -ItemType Directory -Path $runs -Force | Out-Null
+        $rec = [ordered]@{ head = $head; tier = 'full'; status = 'failed'; parts = @([ordered]@{ name = 'all'; status = 'failed' }) }
+        Set-Content -LiteralPath (Join-Path $runs "$($head.Substring(0, 8))-full.json") -Value ($rec | ConvertTo-Json -Depth 4)
+        Set-Content -LiteralPath (Join-Path $runs 'deadbeef-full.json') -Value '{"head":"deadbeef00"}'
+        $in = Step $f
+        $in.agent | Should -Be 'tester'
+        @($in.testRuns).Count | Should -Be 1
+        $in.testRuns[0].tier | Should -Be 'full'
+        $in.testRuns[0].status | Should -Be 'failed'
+        $in.testRuns[0].parts[0].name | Should -Be 'all'
+    }
+
+    It 'blocks in TESTING when the baseline shows the test command does not run, and resumes to the Tester (T25)' {
+        $f = New-Fixture
+        $in = Step $f
+        $base = $in.worktree.baseCommit
+        $stem = Get-OfficeBaselinePath -Config $f.Config -ProjectPath 'grp/proj' -Base $base
+        New-Item -ItemType Directory -Path (Split-Path -Parent $stem) -Force | Out-Null
+        $hash = Get-OfficeTestCommandHash -Parts @(ConvertTo-OfficeTestParts 'pwsh -c test') -Tier 'baseline' -Base $base
+        $rec = [ordered]@{ kind = 'baseline'; base = $base; commandHash = $hash; status = 'not-run'; parts = @([ordered]@{ name = 'all'; status = 'not-run' }) }
+        Set-Content -LiteralPath "$stem.json" -Value ($rec | ConvertTo-Json -Depth 4)
+        Commit-In $in.worktree.path
+        $r = Complete-OfficeImplement -OfficeRoot $f.Office -Id $script:Id -ReplyText (Reply 'done') -Config $f.Config -Now $script:T0
+        $r.Result | Should -Be 'blocked'
+        $r.State | Should -Be 'BLOCKED'
+        $r.Reason | Should -Match 'not-run: all'
+        (Item $f).build.head | Should -Not -BeNullOrEmpty
+        $next = Step $f -Resume
+        $next.agent | Should -Be 'tester'
+        $next.state | Should -Be 'TESTING'
+    }
+
+    It 'ignores a baseline made with another command (T25)' {
+        $f = New-Fixture
+        $in = Step $f
+        $stem = Get-OfficeBaselinePath -Config $f.Config -ProjectPath 'grp/proj' -Base $in.worktree.baseCommit
+        New-Item -ItemType Directory -Path (Split-Path -Parent $stem) -Force | Out-Null
+        Set-Content -LiteralPath "$stem.json" -Value '{"commandHash":"old","status":"not-run","parts":[{"name":"all","status":"not-run"}]}'
+        Commit-In $in.worktree.path
+        (Complete-OfficeImplement -OfficeRoot $f.Office -Id $script:Id -ReplyText (Reply 'done') -Config $f.Config -Now $script:T0).State | Should -Be 'TESTING'
     }
 
     It 'leaves my own clone untouched' {
@@ -230,6 +289,64 @@ Describe 'Complete-OfficeImplement' {
         $r.Problems -join ';' | Should -Match "switched from branch 'my-work' to 'other-work'"
     }
 
+    It 'accepts a clone change I confirm as mine: re-applies the saved reply and notes the change' {
+        $f = New-Fixture
+        $in = Step $f
+        Commit-In $in.worktree.path
+        $null = G $f.Repo checkout -q -b other-work
+        $null = Complete-OfficeImplement -OfficeRoot $f.Office -Id $script:Id -ReplyText (Reply 'done') -Config $f.Config -Now $script:T0
+        (Item $f).state | Should -Be 'BLOCKED'
+        $r = Resume-OfficeImplementAcceptingClone -OfficeRoot $f.Office -Id $script:Id -ReplyText (Reply 'done') -Config $f.Config -Now $script:T0
+        $r.Result | Should -Be 'done'
+        $r.State | Should -Be 'TESTING'
+        (Item $f).build.head | Should -Be @(G $in.worktree.path rev-parse HEAD)[0]
+        (Item $f).blockedBy | Should -BeNullOrEmpty
+        $t = Thread $f
+        $t | Should -Match 'the change to my clone was mine, re-applying the saved Builder reply'
+        $t | Should -Match "Accepted at my request as my own work: my clone at repoPath switched from branch 'my-work' to 'other-work'"
+    }
+
+    It 'accepting a clone change still blocks on a failing worktree check' {
+        $f = New-Fixture
+        $in = Step $f
+        Commit-In $in.worktree.path
+        $null = G $f.Repo checkout -q -b other-work
+        $null = Complete-OfficeImplement -OfficeRoot $f.Office -Id $script:Id -ReplyText (Reply 'done') -Config $f.Config -Now $script:T0
+        Set-Content -LiteralPath (Join-Path $in.worktree.path 'stray.tmp') -Value 'x'
+        $r = Resume-OfficeImplementAcceptingClone -OfficeRoot $f.Office -Id $script:Id -ReplyText (Reply 'done') -Config $f.Config -Now $script:T0
+        $r.State | Should -Be 'BLOCKED'
+        $r.Problems -join ';' | Should -Match 'uncommitted changes.*stray\.tmp'
+        $r.Problems -join ';' | Should -Not -Match 'my clone at repoPath'
+    }
+
+    It 'refuses to accept a clone change when the item was blocked for another reason' {
+        $f = New-Fixture
+        $null = Step $f
+        $null = Complete-OfficeImplement -OfficeRoot $f.Office -Id $script:Id -ReplyText (Reply 'done') -Config $f.Config -Now $script:T0
+        (Item $f).state | Should -Be 'BLOCKED'
+        { Resume-OfficeImplementAcceptingClone -OfficeRoot $f.Office -Id $script:Id -ReplyText (Reply 'done') -Config $f.Config -Now $script:T0 } |
+            Should -Throw '*was not blocked by a change to my clone*'
+        (Item $f).state | Should -Be 'BLOCKED'
+    }
+
+    It 'refuses to accept a clone change for an item that is not BLOCKED' {
+        $f = New-Fixture
+        $null = Step $f
+        { Resume-OfficeImplementAcceptingClone -OfficeRoot $f.Office -Id $script:Id -ReplyText (Reply 'done') -Config $f.Config -Now $script:T0 } |
+            Should -Throw '*BLOCKED by the Builder*'
+    }
+
+    It 'loop-complete.ps1 -AcceptCloneChange applies to the Builder only' {
+        $f = New-Fixture
+        $null = Step $f
+        $reply = Join-Path $f.Office 'reply.md'
+        Set-Content -LiteralPath $reply -Value (Reply 'done') -Encoding utf8
+        $script = Join-Path $script:RepoRoot 'scripts' 'loop-complete.ps1'
+        $out = & pwsh -NoProfile -File $script -Id $script:Id -Agent tester -ReplyFile $reply -AcceptCloneChange -OfficeRoot $f.Office -ConfigPath $f.ConfigPath | ConvertFrom-Json
+        $out.ok | Should -BeFalse
+        $out.error | Should -Match 'Builder only'
+    }
+
     It 'blocks when my own clone was reset to a commit that does not descend from the snapshot (T15d)' {
         $f = New-Fixture
         $null = G $f.Repo commit -q -am 'before the builder'
@@ -293,6 +410,95 @@ Describe 'Complete-OfficeImplement' {
         $null = Step $f
         $r = Complete-OfficeImplement -OfficeRoot $f.Office -Id $script:Id -ReplyText (Reply 'done') -Config $f.Config -Now $script:T0
         $r.Problems -join ';' | Should -Match 'no new commit since the last tested build'
+    }
+}
+
+Describe 'Hidden characters in the change' {
+    BeforeAll {
+        function Write-In([string]$Worktree, [string]$Name, [string]$Text) {
+            [IO.File]::WriteAllText((Join-Path $Worktree $Name), $Text, $script:Utf8)
+        }
+        function Commit-Text([string]$Worktree, [string]$Name, [string]$Text) {
+            Write-In $Worktree $Name $Text
+            $null = G $Worktree add $Name
+            $null = G $Worktree commit -q -m "change $Name"
+        }
+        function Done($F) { Complete-OfficeImplement -OfficeRoot $F.Office -Id $script:Id -ReplyText (Reply 'done') -Config $F.Config -Now $script:T0 }
+        $script:Rlo = [string][char]0x202E
+        $script:Bom = [string][char]0xFEFF
+        $script:Zwj = [string][char]0x200D
+        # The escape as source text. Built from two pieces so this file never holds the raw character.
+        $script:Esc = [string][char]0x5C + 'u202e'
+    }
+
+    It 'blocks a commit that adds a raw bidirectional control and says where' {
+        $f = New-Fixture
+        $in = Step $f
+        Commit-Text $in.worktree.path 'test_a.py' "ok = 1`nname = 'abc$($script:Rlo)'`n"
+        $r = Done $f
+        $r.State | Should -Be 'BLOCKED'
+        $r.Problems -join ';' | Should -Match 'test_a\.py:2 U\+202E \(bidirectional control\)'
+        (Item $f).blockedBy | Should -Be 'builder'
+    }
+
+    It 'blocks a BOM inside the text, a zero-width space and a control character' {
+        $f = New-Fixture
+        $in = Step $f
+        Commit-Text $in.worktree.path 'a.txt' "x$($script:Bom)`ny$([char]0x200B)`nz$([char]0x1B)[0m`n"
+        $p = (Done $f).Problems -join ';'
+        $p | Should -Match 'a\.txt:1 U\+FEFF'
+        $p | Should -Match 'a\.txt:2 U\+200B'
+        $p | Should -Match 'a\.txt:3 U\+001B'
+    }
+
+    It 'accepts escapes, tabs, CRLF, a BOM at the start of a file and a joiner inside an emoji' {
+        $f = New-Fixture
+        $in = Step $f
+        $family = [char]::ConvertFromUtf32(0x1F468) + $script:Zwj + [char]::ConvertFromUtf32(0x1F469)
+        Commit-Text $in.worktree.path 'ok.txt' "$($script:Bom)name = 'abc$($script:Esc)'`r`n`tlabel = '$family'`r`n"
+        $r = Done $f
+        $r.Problems | Should -BeNullOrEmpty
+        $r.State | Should -Be 'TESTING'
+    }
+
+    It 'does not report a hidden character on a line the change did not add' {
+        $f = New-Fixture
+        $null = G $f.Origin checkout -q main
+        Write-In $f.Origin 'old.txt' "old $($script:Rlo) line`nsecond`n"
+        $null = G $f.Origin add old.txt
+        $null = G $f.Origin commit -q -m 'old file'
+        $null = G $f.Repo fetch -q origin
+        $in = Get-OfficeLoopInput -OfficeRoot $f.Office -Id $script:Id -Config $f.Config -Fetch -Now $script:T0
+        Commit-Text $in.worktree.path 'old.txt' "old $($script:Rlo) line`nsecond, edited`n"
+        (Done $f).State | Should -Be 'TESTING'
+    }
+
+    It 'reports the net change, so a later commit that removes the character clears it' {
+        $f = New-Fixture
+        $in = Step $f
+        Commit-Text $in.worktree.path 'a.txt' "x$($script:Rlo)`n"
+        Commit-Text $in.worktree.path 'a.txt' "x$($script:Esc)`n"
+        (Done $f).State | Should -Be 'TESTING'
+    }
+
+    It 'gives the Builder a check that also reads staged, unstaged and untracked files' {
+        $f = New-Fixture
+        $in = Step $f
+        $in.checks.hiddenChars | Should -Match "check-hidden-chars\.ps1' -Id '$($script:Id)'$"
+        $script = Join-Path $script:RepoRoot 'scripts' 'check-hidden-chars.ps1'
+        $clean = (& pwsh -NoProfile -File $script -Id $script:Id -OfficeRoot $f.Office) -join "`n" | ConvertFrom-Json
+        $clean.ok | Should -BeTrue
+        $clean.clean | Should -BeTrue
+        Write-In $in.worktree.path 'new.txt' "fine`nbad$($script:Rlo)`n"
+        Write-In $in.worktree.path 'app.txt' "v1`nalso bad$([char]0x200B)`n"
+        $out = (& pwsh -NoProfile -File $script -Id $script:Id -OfficeRoot $f.Office) -join "`n" | ConvertFrom-Json
+        $out.clean | Should -BeFalse
+        @($out.findings | ForEach-Object { "$($_.file):$($_.line) $($_.code)" }) | Sort-Object | Should -Be @('app.txt:2 U+200B', 'new.txt:2 U+202E')
+    }
+
+    It 'is described in the Builder definition' {
+        $def = Get-Content -Raw -Encoding utf8 (Join-Path $script:RepoRoot '.claude' 'agents' 'builder.md')
+        $def | Should -Match 'checks\.hiddenChars'
     }
 }
 
@@ -649,6 +855,22 @@ Describe 'Read-OfficeReviewItems' {
         @($p.Items.Axis) | Should -Be @('正確性', '效能')
     }
 
+    It 'reads a field whose value is a nested list on the following lines' {
+        $item = "### R-1：既存失敗`n- 面向：正確性`n- 判定：建議`n- 位置：`n  - a.ts:7`n  - b.ts:9`n- 說明：`n  - 第一項`n    - 細項`n  - 第二項`n- 建議修法：寫進 MR`n"
+        $p = Read-OfficeReviewItems (RevReport $item)
+        $p.Errors | Should -BeNullOrEmpty
+        $p.Items[0].Verdict | Should -Be '建議'
+        $p.Items[0].Location | Should -Be 'a.ts:7 b.ts:9'
+        $p = Read-OfficeReviewItems (RevReport ($item -replace "`n", "`r`n"))
+        $p.Errors | Should -BeNullOrEmpty
+        $p.Items[0].Location | Should -Be 'a.ts:7 b.ts:9'
+    }
+
+    It 'still reports a field that ends at the colon with nothing indented below it' {
+        $item = "### R-1：x`n- 面向：正確性`n- 判定：建議`n- 位置：a.ts:7`n- 說明：`n- 建議修法：y`n"
+        (Read-OfficeReviewItems (RevReport $item)).Errors | Should -Match "R-1: missing '- 說明："
+    }
+
     It 'reports a missing field and a missing section' {
         (Read-OfficeReviewItems (RevReport ((RevItem 'R-1' '建議') -replace '- 說明：[^\n]*\n', ''))).Errors | Should -Match "R-1: missing '- 說明："
         (Read-OfficeReviewItems "## 範圍`nx").Errors | Should -Be @('no ## 審查意見 section')
@@ -889,7 +1111,7 @@ Describe 'Base moved since the plan (T15c)' {
     BeforeAll {
         # plan.md lists app.txt and a migration placeholder; brief.md lists the lib/ folder and a bare root file.
         $script:PlanText = "# Plan`n## 概要`n## 分析`n程式碼基準：abc1234（refs/remotes/origin/main）`n## 選定做法與理由`n## 考慮過但沒採用`n無`n## 任務清單`n" +
-            "## 預計修改的檔案`n- ``app.txt``：改 ``Get-Average`` 的 ``[int[]]```n- ``migrations/<新 revision>_root_cause.py``：新增`n- ``src/a.ps1``、``src/b.ps1``：兩個`n- 不碰 ``package.json```n## 驗證與回退`n"
+            "## 預計修改的檔案`n- ``app.txt``：改 ``Get-Average`` 的 ``[int[]]```n- ``migrations/<新 revision>_add_column.py``：新增`n- ``src/a.ps1``、``src/b.ps1``：兩個`n- 不碰 ``package.json```n## 驗證與回退`n"
         $script:BriefText = "# Brief`n## 摘要`n## 排序依據`n## 發現於`n## 驗收條件草稿`n## 範圍`n## 相關程式碼`n程式碼基準：abc1234`n- ``lib/``：共用`n- ``README.md``：說明`n- ``models.py``：裸檔名`n## 風險標記`n## 待釐清問題`n"
         function Write-Docs($F) {
             $dir = Join-Path $F.Office 'work' $script:Id
@@ -928,7 +1150,7 @@ Describe 'Base moved since the plan (T15c)' {
         $f = New-Fixture
         Write-Docs $f
         $paths = Get-OfficePlannedPaths (Join-Path $f.Office 'work' $script:Id)
-        @($paths | Where-Object Source -ceq 'plan' | ForEach-Object Pattern) | Should -Be @('app.txt', 'migrations/<新 revision>_root_cause.py', 'src/a.ps1', 'src/b.ps1', 'package.json')
+        @($paths | Where-Object Source -ceq 'plan' | ForEach-Object Pattern) | Should -Be @('app.txt', 'migrations/<新 revision>_add_column.py', 'src/a.ps1', 'src/b.ps1', 'package.json')
         @($paths | Where-Object Source -ceq 'brief' | ForEach-Object Pattern) | Should -Be @('lib/', 'README.md', 'models.py')
         @($paths | ForEach-Object Pattern) | Should -Not -Contain 'Get-Average'
         @($paths | ForEach-Object Pattern) | Should -Not -Contain '[int[]]'
@@ -956,7 +1178,7 @@ Describe 'Base moved since the plan (T15c)' {
 
     It 'moved onto <Name>: raises G2 base-moved and creates no worktree' -ForEach @(
         @{ Name = 'a planned file'; File = 'app.txt'; Pattern = 'app.txt'; Source = 'plan' }
-        @{ Name = 'a placeholder pattern'; File = 'migrations/0042_root_cause.py'; Pattern = 'migrations/<新 revision>_root_cause.py'; Source = 'plan' }
+        @{ Name = 'a placeholder pattern'; File = 'migrations/0042_add_column.py'; Pattern = 'migrations/<新 revision>_add_column.py'; Source = 'plan' }
         @{ Name = 'a folder the brief lists'; File = 'lib/util/x.txt'; Pattern = 'lib/'; Source = 'brief' }
         @{ Name = 'a file the plan says it will not touch'; File = 'package.json'; Pattern = 'package.json'; Source = 'plan' }
     ) {
@@ -1197,6 +1419,99 @@ Describe 'Rework from READY (Start-OfficeRework)' {
     }
 }
 
+Describe 'Changing or withdrawing a rework the Builder blocked on' {
+    BeforeAll {
+        # READY -> rework -> the Builder returns blocked without committing; returns the worktree path.
+        function To-ReworkBlocked($F) {
+            $wt = To-Review $F
+            $r = Review $F reviewer done (RevReport (RevItem 'R-2' '建議'))
+            if ($r.State -cne 'READY') { throw "setup: expected READY, got $($r.State): $($r.Reason)" }
+            $null = Start-OfficeRework -OfficeRoot $F.Office -Id $script:Id -Note 'R-2 of review-report.md' -Config $F.Config -Now $script:T0
+            $b = Build $F blocked
+            if ($b.State -cne 'BLOCKED') { throw "setup: expected BLOCKED, got $($b.State): $($b.Reason)" }
+            $wt
+        }
+    }
+
+    It 'replaces the note with a new ruled G2 rework decision and resumes to BUILDING in the same round' {
+        $f = New-Fixture
+        $null = To-ReworkBlocked $f
+        $old = (Item $f)['rework'].decision
+        $r = Update-OfficeRework -OfficeRoot $f.Office -Id $script:Id -Note 'R-3 of review-report.md instead of R-2' -Now $script:T0
+        $r.State | Should -Be 'BUILDING'
+        $r.Round | Should -Be 1
+        $r.Decision | Should -BeGreaterThan $old
+        $s = Item $f
+        $s.pendingDecision | Should -BeNullOrEmpty
+        $s['blockedBy'] | Should -BeNullOrEmpty
+        $s['rework'].note | Should -Be 'R-3 of review-report.md instead of R-2'
+        $d = Decision $f $r.Decision
+        $d.kind | Should -Be 'rework'
+        $d.ruling.note | Should -Be 'R-3 of review-report.md instead of R-2'
+        $in = Step $f
+        $in.agent | Should -Be 'builder'
+        $in.feedback.from | Should -Be 'user'
+        $in.feedback.ruling.decision | Should -Be $r.Decision
+        $in.feedback.ruling.note | Should -Be 'R-3 of review-report.md instead of R-2'
+        Thread $f | Should -Match "replaces the rework note of G2 #$old"
+    }
+
+    It 'withdraws the rework back to READY with the reviewed build unchanged' {
+        $f = New-Fixture
+        $null = To-ReworkBlocked $f
+        $head = (Item $f).build.head
+        $r = Stop-OfficeRework -OfficeRoot $f.Office -Id $script:Id -Note 'leave R-2 to the manual check' -Now $script:T0
+        $r.State | Should -Be 'READY'
+        $r.Round | Should -Be 1
+        $s = Item $f
+        $s['rework'] | Should -BeNullOrEmpty
+        $s['blockedBy'] | Should -BeNullOrEmpty
+        $s.build.head | Should -Be $head
+        $s.history[-1].to | Should -Be 'READY'
+        $s.history[-1].decision | Should -Be $r.Decision
+        (Decision $f $r.Decision).kind | Should -Be 'rework-withdrawn'
+        (Step $f).action | Should -Be 'ready'
+    }
+
+    It 'refuses when the worktree moved or has uncommitted changes' {
+        $f = New-Fixture
+        $wt = To-ReworkBlocked $f
+        Set-Content -LiteralPath (Join-Path $wt 'app.txt') -Value 'half done'
+        { Stop-OfficeRework -OfficeRoot $f.Office -Id $script:Id -Now $script:T0 } | Should -Throw '*uncommitted changes*'
+        $null = G $wt add app.txt
+        $null = G $wt commit -q -m 'partial'
+        { Update-OfficeRework -OfficeRoot $f.Office -Id $script:Id -Note 'x' -Now $script:T0 } | Should -Throw '*moved since the rework started*'
+        (Item $f).state | Should -Be 'BLOCKED'
+    }
+
+    It 'refuses when there is no rework, or the item is not BLOCKED by the Builder' {
+        $f = New-Fixture
+        $null = To-Review $f
+        $r = Review $f reviewer done (RevReport (RevItem 'R-2' '建議'))
+        { Stop-OfficeRework -OfficeRoot $f.Office -Id $script:Id -Now $script:T0 } | Should -Throw '*no rework in progress*'
+        $null = Start-OfficeRework -OfficeRoot $f.Office -Id $script:Id -Note 'R-2' -Config $f.Config -Now $script:T0
+        { Update-OfficeRework -OfficeRoot $f.Office -Id $script:Id -Note 'x' -Now $script:T0 } | Should -Throw '*BLOCKED*'
+    }
+
+    It 'rework.ps1 updates a blocked rework with -Note and withdraws it with -Withdraw' {
+        $f = New-Fixture
+        $null = To-ReworkBlocked $f
+        $script = Join-Path $script:RepoRoot 'scripts' 'rework.ps1'
+        $none = & pwsh -NoProfile -File $script -Ref $script:Id -OfficeRoot $f.Office -ConfigPath $f.ConfigPath | ConvertFrom-Json
+        $none.ok | Should -BeFalse
+        $none.error | Should -Match 'needs -Note'
+        $u = & pwsh -NoProfile -File $script -Ref $script:Id -Note 'R-3' -OfficeRoot $f.Office -ConfigPath $f.ConfigPath | ConvertFrom-Json
+        $u.ok | Should -BeTrue
+        $u.action | Should -Be 'update'
+        $u.state | Should -Be 'BUILDING'
+        $null = Build $f blocked
+        $w = & pwsh -NoProfile -File $script -Ref $script:Id -Withdraw -OfficeRoot $f.Office -ConfigPath $f.ConfigPath | ConvertFrom-Json
+        $w.ok | Should -BeTrue
+        $w.action | Should -Be 'withdraw'
+        $w.state | Should -Be 'READY'
+    }
+}
+
 Describe 'Rename-OfficeBranch' {
     BeforeAll {
         function Rename($F, [string]$Branch) {
@@ -1273,6 +1588,64 @@ Describe 'Rename-OfficeBranch' {
     }
 }
 
+Describe 'Stop-OfficeWorkItem' {
+    BeforeAll {
+        function Park($F) {
+            $wt = To-Testing $F
+            $null = Set-OfficeWorkItemState -OfficeRoot $F.Office -Id $script:Id -State 'PARKED' -Now $script:T0
+            $wt
+        }
+        function Drop-Worktree($F, [string]$Wt) { $null = G $F.Repo worktree remove --force $Wt }
+    }
+
+    It 'frees the build slot of a parked build whose worktree is gone, and says so in the thread' {
+        $f = New-Fixture
+        $wt = Park $f
+        @(Get-OfficeActiveBuilds -OfficeRoot $f.Office) | Should -Be @($script:Id)
+        Drop-Worktree $f $wt
+        $r = Stop-OfficeWorkItem -OfficeRoot $f.Office -Id $script:Id -Note 'issue closed another way' -Now $script:T0
+        $r.State | Should -Be 'PARKED'
+        $r.AbandonedAt | Should -Not -BeNullOrEmpty
+        @(Get-OfficeActiveBuilds -OfficeRoot $f.Office).Count | Should -Be 0
+        Thread $f | Should -Match 'Abandoned while PARKED \(was TESTING\); it no longer holds a build slot\. issue closed another way'
+    }
+
+    It 'refuses while the worktree still exists' {
+        $f = New-Fixture
+        $null = Park $f
+        { Stop-OfficeWorkItem -OfficeRoot $f.Office -Id $script:Id -Now $script:T0 } | Should -Throw '*still exists*'
+        @(Get-OfficeActiveBuilds -OfficeRoot $f.Office) | Should -Be @($script:Id)
+    }
+
+    It 'refuses a work item that is not PARKED' {
+        $f = New-Fixture
+        $null = To-Testing $f
+        { Stop-OfficeWorkItem -OfficeRoot $f.Office -Id $script:Id -Now $script:T0 } | Should -Throw '*Only a PARKED work item*'
+    }
+
+    It 'an abandoned work item cannot be resumed or abandoned again' {
+        $f = New-Fixture
+        $wt = Park $f
+        Drop-Worktree $f $wt
+        $null = Stop-OfficeWorkItem -OfficeRoot $f.Office -Id $script:Id -Now $script:T0
+        { Set-OfficeWorkItemState -OfficeRoot $f.Office -Id $script:Id -State 'TESTING' -Now $script:T0 } | Should -Throw '*was abandoned*'
+        { Stop-OfficeWorkItem -OfficeRoot $f.Office -Id $script:Id -Now $script:T0 } | Should -Throw '*already abandoned*'
+    }
+
+    It 'abandon.ps1 prints the result as JSON, and an error as ok = false' {
+        $f = New-Fixture
+        $wt = Park $f
+        $script = Join-Path $script:RepoRoot 'scripts' 'abandon.ps1'
+        $bad = & pwsh -NoProfile -File $script -Ref 'grp/proj#7' -OfficeRoot $f.Office | ConvertFrom-Json
+        $bad.ok | Should -BeFalse
+        Drop-Worktree $f $wt
+        $ok = & pwsh -NoProfile -File $script -Ref 'grp/proj#7' -OfficeRoot $f.Office | ConvertFrom-Json
+        $ok.ok | Should -BeTrue
+        $ok.state | Should -Be 'PARKED'
+        $ok.abandonedAt | Should -Not -BeNullOrEmpty
+    }
+}
+
 Describe 'Reviewer agent definition' {
     BeforeAll { $script:Rev = Get-Content -Raw -Encoding utf8 (Join-Path $script:RepoRoot '.claude' 'agents' 'reviewer.md') }
 
@@ -1285,5 +1658,170 @@ Describe 'Reviewer agent definition' {
         foreach ($x in '範圍', '審查意見') { $script:Rev | Should -Match "(?m)^## $x\s*$" }
         foreach ($x in '面向', '判定', '位置', '說明', '建議修法') { $script:Rev | Should -Match "(?m)^- ${x}：" }
         foreach ($x in '正確性', '可讀性', '架構', '安全性', '效能', '必須修', '建議') { $script:Rev | Should -Match "``$x``" }
+    }
+}
+
+# --- T28: manualTest in the Tester's report, G2 manual-test (SPEC §3.14) ----------------------------
+
+Describe 'Manual test (T28)' {
+    BeforeAll {
+        function ManualReport([string]$Section) { $script:TestReport + "`n## 手動測試`n$Section`n" }
+        function Tested($F, [string]$Section) {
+            $null = To-Testing $F
+            $null = Step $F
+            Complete-OfficeLoopReview -OfficeRoot $F.Office -Id $script:Id -Agent tester -ReplyText (Reply 'done' (ManualReport $Section)) -Now $script:T0
+        }
+        function To-ReadyWith($F, [string]$Section) {
+            $r = Tested $F $Section
+            if ($r.State -cne 'SEC_REVIEW') { throw "setup: expected SEC_REVIEW, got $($r.State): $($r.Reason)" }
+            $null = Step $F
+            $null = Review $F security done (SecReport '無')
+            $null = Step $F
+            $r = Review $F reviewer done (RevReport (RevItem 'R-1' '建議'))
+            if ($r.State -cne 'READY') { throw "setup: expected READY, got $($r.State): $($r.Reason)" }
+        }
+        function ManualFile($F) { Join-Path $F.Office 'work' $script:Id 'manual-test.md' }
+        $script:Required = "manualTest: required`nmanualTestReason: 欄位寬度要用眼睛看`n`n1. 先確認測試資料：項目 #1 有三張圖片附件`n2. 打開項目 #1，調整面板`n3. 預期：寬度跟著游標改變"
+    }
+
+    It 'records manualTest none for the tested head and writes no manual-test.md' {
+        $f = New-Fixture
+        $r = Tested $f "manualTest: none`nmanualTestReason: 全部由單元測試涵蓋"
+        $r.State | Should -Be 'SEC_REVIEW'
+        $r.ManualTest.value | Should -Be 'none'
+        $s = Item $f
+        $s.manualTest.value | Should -Be 'none'
+        $s.manualTest.reason | Should -Be '全部由單元測試涵蓋'
+        $s.manualTest.head | Should -Be $s.build.head
+        $s.manualTest.verified | Should -BeNullOrEmpty
+        Test-Path -LiteralPath (ManualFile $f) | Should -BeFalse
+    }
+
+    It 'records manualTest required and writes the steps to manual-test.md' {
+        $f = New-Fixture
+        $r = Tested $f $script:Required
+        $r.State | Should -Be 'SEC_REVIEW'
+        $s = Item $f
+        $s.manualTest.value | Should -Be 'required'
+        $s.manualTest.reason | Should -Be '欄位寬度要用眼睛看'
+        $text = Get-Content -Raw -Encoding utf8 -LiteralPath (ManualFile $f)
+        $text | Should -Match 'grp/proj#7'
+        $text | Should -Match ([regex]::Escape($s.build.head))
+        $text | Should -Match '欄位寬度要用眼睛看'
+        $text | Should -Match '先確認測試資料'
+        $text | Should -Match '預期：寬度跟著游標改變'
+        $text | Should -Not -Match 'manualTest:'
+    }
+
+    It 'treats a report without a manualTest line as required (fail closed), without blocking' {
+        $f = New-Fixture
+        $null = To-Testing $f
+        $null = Step $f
+        $r = Complete-OfficeLoopReview -OfficeRoot $f.Office -Id $script:Id -Agent tester -ReplyText (Reply 'done' $script:TestReport) -Now $script:T0
+        $r.State | Should -Be 'SEC_REVIEW'
+        (Item $f).manualTest.value | Should -Be 'required'
+        (Item $f).manualTest.reason | Should -Match 'no ## 手動測試 section'
+    }
+
+    It 'treats an unknown manualTest value, or a section without the line, as required' {
+        $f = New-Fixture
+        $null = Tested $f "manualTest: maybe"
+        (Item $f).manualTest.value | Should -Be 'required'
+        (Item $f).manualTest.reason | Should -Match 'manualTest: maybe'
+        $g = New-Fixture
+        $null = Tested $g "1. 打開頁面"
+        (Item $g).manualTest.value | Should -Be 'required'
+        (Item $g).manualTest.reason | Should -Match 'no manualTest line'
+    }
+
+    It 'replaces the record and removes a stale manual-test.md when a later round needs no manual test' {
+        $f = New-Fixture
+        $null = To-Testing $f
+        $null = Step $f
+        $null = Complete-OfficeLoopReview -OfficeRoot $f.Office -Id $script:Id -Agent tester -ReplyText (Reply 'objection' (ManualReport $script:Required) 'builder') -Config $f.Config -Now $script:T0
+        $null = Build $f
+        $null = Step $f
+        $r = Complete-OfficeLoopReview -OfficeRoot $f.Office -Id $script:Id -Agent tester -ReplyText (Reply 'done' (ManualReport 'manualTest: none')) -Now $script:T0
+        $r.State | Should -Be 'SEC_REVIEW'
+        (Item $f).manualTest.value | Should -Be 'none'
+        (Item $f).manualTest.head | Should -Be (Item $f).build.head
+        Test-Path -LiteralPath (ManualFile $f) | Should -BeFalse
+    }
+
+    It 'raises a G2 manual-test at READY, with only the reference in the question' {
+        $f = New-Fixture
+        To-ReadyWith $f $script:Required
+        $n = Request-OfficeManualTestG2 -OfficeRoot $f.Office -Id $script:Id -Now $script:T0
+        $d = Decision $f $n
+        $d.gate | Should -Be 'G2'
+        $d.kind | Should -Be 'manual-test'
+        @($d.options).Count | Should -Be 3
+        $d.question | Should -Match 'grp/proj#7'
+        $d.question | Should -Not -Match 'Fix average'
+        (Item $f).pendingDecision | Should -Be $n
+        (Item $f).state | Should -Be 'READY'
+    }
+
+    It 'refuses a G2 manual-test when <case>' -ForEach @(
+        @{ case = 'no manual test is needed'; section = 'manualTest: none'; park = $false }
+        @{ case = 'the work item is not READY'; section = "manualTest: required`nmanualTestReason: x"; park = $true }
+    ) {
+        $f = New-Fixture
+        To-ReadyWith $f $section
+        if ($park) { $null = Set-OfficeWorkItemState -OfficeRoot $f.Office -Id $script:Id -State 'PARKED' -Now $script:T0 }
+        { Request-OfficeManualTestG2 -OfficeRoot $f.Office -Id $script:Id -Now $script:T0 } | Should -Throw
+        (Item $f).pendingDecision | Should -BeNullOrEmpty
+    }
+
+    It 'option 1 records the manual test as verified for the head and stays READY' {
+        $f = New-Fixture
+        To-ReadyWith $f $script:Required
+        $n = Request-OfficeManualTestG2 -OfficeRoot $f.Office -Id $script:Id -Now $script:T0
+        $r = Invoke-OfficeManualTestRuling -OfficeRoot $f.Office -Id $script:Id -DecisionId $n -Choice 1 -Note '三個瀏覽器都試過' -Now $script:T0
+        $r.State | Should -Be 'READY'
+        $s = Item $f
+        $s.pendingDecision | Should -BeNullOrEmpty
+        $s.manualTest.verified.decision | Should -Be $n
+        $s.manualTest.verified.head | Should -Be $s.build.head
+        $s.manualTest.verified.note | Should -Be '三個瀏覽器都試過'
+    }
+
+    It 'option 2 stays READY and holds the head back from autopilot until a rework' {
+        $f = New-Fixture
+        To-ReadyWith $f $script:Required
+        $n = Request-OfficeManualTestG2 -OfficeRoot $f.Office -Id $script:Id -Now $script:T0
+        $r = Invoke-OfficeManualTestRuling -OfficeRoot $f.Office -Id $script:Id -DecisionId $n -Choice 2 -Note '拖曳會跳動' -Now $script:T0
+        $r.State | Should -Be 'READY'
+        $s = Item $f
+        $s.manualTest.verified | Should -BeNullOrEmpty
+        $s.autopilotHold.decision | Should -Be $n
+        $s.autopilotHold.head | Should -Be $s.build.head
+        $s.autopilotHold.note | Should -Be '拖曳會跳動'
+    }
+
+    It 'option 3 parks the work item' {
+        $f = New-Fixture
+        To-ReadyWith $f $script:Required
+        $n = Request-OfficeManualTestG2 -OfficeRoot $f.Office -Id $script:Id -Now $script:T0
+        (Invoke-OfficeManualTestRuling -OfficeRoot $f.Office -Id $script:Id -DecisionId $n -Choice 3 -Now $script:T0).State | Should -Be 'PARKED'
+    }
+
+    It 'resolve-decision.ps1 applies a manual-test ruling' {
+        $f = New-Fixture
+        To-ReadyWith $f $script:Required
+        $n = Request-OfficeManualTestG2 -OfficeRoot $f.Office -Id $script:Id -Now $script:T0
+        $out = pwsh -NoProfile -File (Join-Path $script:RepoRoot 'scripts' 'resolve-decision.ps1') -Id $script:Id -DecisionId $n -Choice 1 -OfficeRoot $f.Office -ConfigPath $f.ConfigPath | ConvertFrom-Json
+        $out.ok | Should -BeTrue
+        $out.kind | Should -Be 'manual-test'
+        $out.state | Should -Be 'READY'
+        (Item $f).manualTest.verified.decision | Should -Be $n
+    }
+
+    It 'the Tester definition documents the manual test section' {
+        $def = Get-Content -Raw -Encoding utf8 (Join-Path $script:RepoRoot '.claude' 'agents' 'tester.md')
+        $def | Should -Match '(?m)^## 手動測試\s*$'
+        $def | Should -Match 'manualTest: required'
+        $def | Should -Match 'manualTest: none'
+        $def | Should -Match 'manualTestReason:'
     }
 }

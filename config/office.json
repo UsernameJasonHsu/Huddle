@@ -1,0 +1,15 @@
+{
+  "workspaceRoot": "C:\\huddle-workspace",
+  "unknownProject": "auto-clone",
+  "maxAutoRounds": 3,
+  "maxActiveBuilds": 1,
+  "retentionDays": 30,
+  "projects": [
+    {
+      "match": "acme/SupportDesk",
+      "repoPath": "C:\\src\\SupportDesk",
+      "baseBranch": null,
+      "commands": { "build": null, "test": null }
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "bosses": { "bear": "bossbear", "duck": "bossduck" },
+  "assigned": false,
+  "mentions": false,
+  "watch": []
+}

@@ -1,0 +1,8 @@
+{
+  "enabled": false,
+  "projects": [],
+  "jiraProjects": {},
+  "councilProjects": [],
+  "maxIssuesPerPass": 3,
+  "maxDeliveriesPerPass": 1
+}

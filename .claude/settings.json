@@ -2,7 +2,11 @@
   "permissions": {
     "allow": [
       "Bash(pwsh -NoProfile -File scripts/notify-decision.ps1)",
-      "PowerShell(pwsh -NoProfile -File scripts/notify-decision.ps1)"
+      "PowerShell(pwsh -NoProfile -File scripts/notify-decision.ps1)",
+      "Bash(pwsh -NoProfile -File scripts/auto-issue.ps1 -Key *)",
+      "PowerShell(pwsh -NoProfile -File scripts/auto-issue.ps1 -Key *)",
+      "Bash(pwsh -NoProfile -File scripts/auto-deliver.ps1 -Id *)",
+      "PowerShell(pwsh -NoProfile -File scripts/auto-deliver.ps1 -Id *)"
     ],
     "deny": [
       "Bash(glab issue note *)",

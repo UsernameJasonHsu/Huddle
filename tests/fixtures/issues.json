@@ -2,12 +2,12 @@
   {
     "id": 9001,
     "iid": 11,
-    "references": { "full": "tools/other/tool#11" },
+    "references": { "full": "corp/other/tool#11" },
     "title": "Unlisted project, critical severity label",
     "issue_type": "issue",
     "labels": ["severity::critical"],
     "severity": "UNKNOWN",
-    "web_url": "https://gitlab.example/tools/other/tool/-/issues/11",
+    "web_url": "https://gitlab.example/corp/other/tool/-/issues/11",
     "due_date": "2026-11-06",
     "updated_at": "2026-10-01T00:00:00Z"
   },

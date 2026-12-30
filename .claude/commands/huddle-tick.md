@@ -21,9 +21,15 @@ Run one pass of the Huddle office. Follow the "Office (Huddle)" rules in CLAUDE.
      was closed without a merge or its pipeline failed), `unblocked` rows (the MR a work item waited for
      was merged: give the reference and the MR, and when `ready` is true say it can be taken with
      `/huddle-take`; do not take it yourself), `purged` rows (a `purged` item: say what was
-     removed; a `skipped` item: say its worktree has uncommitted changes and nothing was touched), and
+     removed; a `skipped` item: give its `reason`,
+     uncommitted changes in the worktree or a failed vault export, and say nothing was deleted), and
      `errors`. If nothing happened, say "Huddle tick: nothing to do."
    - For `rebrief-replan`, say the plan needs review before G1.
+   - For `issue-closed` (a work item never built whose issue was closed on GitLab): give the reference
+     and say that if it will not be built, I can abandon it with
+     `pwsh -NoProfile -File scripts/abandon.ps1 -Ref "<reference>"`. Never run `abandon.ps1` yourself;
+     it runs only when I ask. The row comes back on every tick until I abandon the item or the issue is
+     reopened, so keep it to one line.
    - For a BLOCKED result, give the reason and the blocking questions from `brief.md`, as `/huddle-take` does.
 4. For each update with `action: raise-g2`, read `office/work/<id>/decisions/<decision>.md` and ask me with
    AskUserQuestion, using its question and options. Then run

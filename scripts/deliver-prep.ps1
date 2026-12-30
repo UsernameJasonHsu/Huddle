@@ -3,8 +3,12 @@
 # folder (labels and build at this point) and prints JSON for the Builder's mr-draft run:
 #   { ok, action, reason, id, state, project, iid, workDir, agent, builderMode, replyFile, title, webUrl,
 #     planPath, briefPath, threadPath, reports: { test, security, review }, mrDraftPath, repoPath,
-#     baseBranch, worktree: { path, branch, baseCommit, head }, waivers, availableLabels, a1Line,
-#     revisionNote, gitlabHost, existingMrs (existing-mr only) }
+#     baseBranch, worktree: { path, branch, baseCommit, diffBase, head }, waivers, availableLabels, a1Line,
+#     revisionNote, gitlabHost, existingMrs (existing-mr only),
+#     jiraLinks, jiraWarning (both only when `jiraHost` is configured) }
+# jiraLinks: the Jira keys the issue description links as [KEY](https://<jiraHost>/browse/KEY), the
+# rule CI jira-link-check uses; jiraWarning: set when there is none or the issue could not be read
+# (a warning only, the delivery goes on).
 # action: run-agent | existing-mr (gitlab-mr G2: update that MR, do not open another) | none.
 # -Ref is 'group/project#iid', 'project#iid', the issue URL, or the office id. -Note asks the Builder to
 # revise the previous draft. Nothing is pushed or posted.
@@ -36,5 +40,6 @@ try {
 catch {
     $out = [ordered]@{ ok = $false; ref = $Ref; error = $_.Exception.Message }
 }
+if (Get-Command Sync-OfficeVault -ErrorAction Ignore) { Sync-OfficeVault -OfficeRoot $OfficeRoot }   # SPEC §3.15
 $out | ConvertTo-Json -Depth 5
 exit 0

@@ -60,13 +60,11 @@ function Split-CommandTokens([string]$Command, [switch]$QuoteAware) {
     , @($s -split '\s+' | Where-Object { $_ -ne '' })
 }
 
-function Test-Separator([string]$Token) { $Token -match '^[;|&(){}`]+$' }
-
 function Get-Segments([string[]]$Tokens) {
     $segments = [System.Collections.Generic.List[object]]::new()
     $current = [System.Collections.Generic.List[string]]::new()
     foreach ($t in $Tokens) {
-        if (Test-Separator $t) {
+        if ($t -match '^[;|&(){}`]+$') {
             if ($current.Count) { $segments.Add($current.ToArray()); $current.Clear() }
         }
         else { $current.Add($t) }
@@ -80,6 +78,16 @@ function Get-ProgramName([string]$Token) {
     $leaf -replace '\.exe$', ''
 }
 
+# The tokens after index $Index as a new array. A script's text can be one segment of tens of thousands
+# of tokens, so this is a block copy: a range index or a pipeline per token made the scan take minutes.
+function Get-TokensAfter([string[]]$Tokens, [int]$Index) {
+    $count = $Tokens.Count - $Index - 1
+    if ($count -le 0) { return , [string[]]@() }
+    $rest = [string[]]::new($count)
+    [Array]::Copy($Tokens, $Index + 1, $rest, 0, $count)
+    , $rest
+}
+
 function Get-GitDecision([string[]]$Rest) {
     $j = 0
     while ($j -lt $Rest.Count -and $Rest[$j].StartsWith('-')) {
@@ -87,10 +95,11 @@ function Get-GitDecision([string[]]$Rest) {
     }
     if ($j -ge $Rest.Count) { return New-Decision 'none' '' }
     $sub = $Rest[$j].ToLowerInvariant()
-    $after = @($Rest | Select-Object -Skip ($j + 1))
+    $after = Get-TokensAfter $Rest $j
 
     if ($sub -eq 'push') {
-        if ($after -ccontains '--dry-run' -or $after -ccontains '-n') { return New-Decision 'none' '' }
+        # IndexOf compares whole strings by ordinal, as -ccontains does, without a pass through the engine per token.
+        if ([Array]::IndexOf($after, '--dry-run') -ge 0 -or [Array]::IndexOf($after, '-n') -ge 0) { return New-Decision 'none' '' }
         return New-Decision 'ask' 'git push writes to a remote repository (G3).'
     }
     if ($sub -eq 'send-pack') { return New-Decision 'ask' 'git send-pack writes to a remote repository (G3).' }
@@ -247,14 +256,12 @@ function Get-GateDecision {
     foreach ($segment in $segments) {
         for ($i = 0; $i -lt $segment.Count; $i++) {
             $program = Get-ProgramName $segment[$i]
-            # Assigned in two steps: an `else { @() }` branch emits nothing and would leave $rest null.
-            $rest = @()
-            if ($i + 1 -lt $segment.Count) { $rest = @($segment[($i + 1)..($segment.Count - 1)]) }
+            # The rest of the segment is copied only for a program that reads it.
             $d = switch ($program) {
-                'git' { Get-GitDecision $rest }
-                'glab' { Get-GlabDecision $rest $Command }
+                'git' { Get-GitDecision (Get-TokensAfter $segment $i) }
+                'glab' { Get-GlabDecision (Get-TokensAfter $segment $i) $Command }
                 { $_ -in 'iex', 'invoke-expression' } { New-Decision 'ask' 'Invoke-Expression hides the real command from the gate (G3).' }
-                { $_ -in $script:HttpPsPrograms -or $_ -in 'curl', 'wget' } { Get-HttpDecision $program $rest }
+                { $_ -in $script:HttpPsPrograms -or $_ -in 'curl', 'wget' } { Get-HttpDecision $program (Get-TokensAfter $segment $i) }
                 { $_ -like '*post-issue-note.ps1' } { New-Decision 'ask' 'post-issue-note.ps1 comments on GitLab as the bot (G3).' }
                 { $_ -in '-encodedcommand', '-enc', '-ec' } { New-Decision 'ask' 'Encoded commands hide the real command from the gate (G3).' }
                 default { $null }

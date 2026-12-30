@@ -12,7 +12,7 @@ BeforeAll {
     $script:Utf8 = [Text.UTF8Encoding]::new($false)
     $script:FullPlan = "# Plan`n## 概要`n## 分析`n## 選定做法與理由`n## 考慮過但沒採用`n無`n## 任務清單`n## 預計修改的檔案`n## 驗證與回退`n"
     $script:Done = "Plan written.`n`n``````yaml`noutcome: done`nsummary: ""plan ready""`nnext: []`n```````n"
-    $script:Blocked = "Cannot plan.`n`n``````yaml`noutcome: blocked`nsummary: ""need the SMTP owner""`nnext: []`n```````n"
+    $script:Blocked = "Cannot plan.`n`n``````yaml`noutcome: blocked`nsummary: ""need the disk owner""`nnext: []`n```````n"
 
     function G([string]$Repo) {
         $out = & git -C $Repo @args 2>&1
@@ -50,6 +50,11 @@ BeforeAll {
     }
 
     function Get-Config($F) { Get-OfficeConfig -Path $F.ConfigPath }
+
+    # work-items.json next to the office config: where Get-OfficeConfig reads `personalProjects`.
+    function Set-PersonalProjects($F, [string[]]$Patterns) {
+        [IO.File]::WriteAllText((Join-Path $F.Root 'work-items.json'), (@{ personalProjects = $Patterns } | ConvertTo-Json), $script:Utf8)
+    }
 
     function Get-RepoSnapshot([string]$Repo) {
         [pscustomobject]@{
@@ -134,6 +139,46 @@ Describe 'Get-OfficeActiveBuilds' {
         $null = Set-OfficeWorkItemState -OfficeRoot $F.Office -Id $pp -State 'BLOCKED' -Now $script:T0
         @(Get-OfficeActiveBuilds -OfficeRoot $F.Office) | Should -Be @($b, $r, $pb)
         @(Get-OfficeActiveBuilds -OfficeRoot $F.Office -ExceptId $b) | Should -Be @($r, $pb)
+    }
+
+    It 'counts each lane on its own when a lane is asked for' {
+        $F = New-Fixture
+        Set-PersonalProjects $F 'me/*'
+        $c = Get-Config $F
+        $w = New-Item-InState $F 1 'BUILDING'
+        $p = New-Item-InState $F 2 'TESTING' 'me/tool'
+        @(Get-OfficeActiveBuilds -OfficeRoot $F.Office -Config $c -Lane work) | Should -Be @($w)
+        @(Get-OfficeActiveBuilds -OfficeRoot $F.Office -Config $c -Lane personal) | Should -Be @($p)
+        @(Get-OfficeActiveBuilds -OfficeRoot $F.Office).Count | Should -Be 2
+    }
+}
+
+Describe 'build slot lanes (personalProjects)' {
+    It 'has the work lane only when there is no work-items.json next to the office config' {
+        $c = Get-Config (New-Fixture)
+        @($c.personalProjects).Count | Should -Be 0
+        Get-OfficeProjectLane -Config $c -ProjectPath 'me/tool' | Should -Be 'work'
+    }
+
+    It 'matches personalProjects with -like wildcards and gives each lane its own limit' {
+        $F = New-Fixture
+        Set-PersonalProjects $F 'me/*', 'grp/exact'
+        $c = Get-Config $F
+        Get-OfficeProjectLane -Config $c -ProjectPath 'me/tool' | Should -Be 'personal'
+        Get-OfficeProjectLane -Config $c -ProjectPath 'grp/exact' | Should -Be 'personal'
+        Get-OfficeProjectLane -Config $c -ProjectPath 'grp/proj' | Should -Be 'work'
+        (Get-OfficeLaneLimit -Config $c -Lane work).Key | Should -Be 'maxActiveBuilds'
+        (Get-OfficeLaneLimit -Config $c -Lane personal).Limit | Should -Be 1
+        $c.maxActivePersonalBuilds = 2
+        (Get-OfficeLaneLimit -Config $c -Lane personal).Limit | Should -Be 2
+    }
+
+    It 'rejects a maxActivePersonalBuilds that is not a positive integer' {
+        $F = New-Fixture
+        $raw = Get-Content -Raw $F.ConfigPath | ConvertFrom-Json -AsHashtable
+        $raw.maxActivePersonalBuilds = 0
+        [IO.File]::WriteAllText($F.ConfigPath, ($raw | ConvertTo-Json -Depth 6), $script:Utf8)
+        { Get-Config $F } | Should -Throw '*maxActivePersonalBuilds must be a positive integer*'
     }
 }
 
@@ -238,7 +283,7 @@ Describe 'Save-OfficeProjectProfile' {
 
 Describe 'Set-OfficeProjectCommands' {
     BeforeAll {
-        $script:TestCmd = '(cd frontend && npx vitest run); docker compose run --rm -v "$(pwd -W)/backend:/app" backend python -m pytest tests/ -q'
+        $script:TestCmd = '(cd web && npm test); python -m pytest tests/ -q'
     }
 
     It 'sets the test command of a registered project and leaves the rest of the config as it was' {
@@ -349,11 +394,44 @@ Describe 'Complete-OfficePlan' {
         Get-Content -Raw (Join-Path $F.Office 'work' $id 'thread.md') | Should -Match 'build slot is taken'
     }
 
+    It 'raises G1 for assigned work while only a personal project build is running' {
+        $F = New-Fixture
+        Set-PersonalProjects $F 'me/*'
+        $null = New-Item-InState $F 1 'BUILDING' 'me/tool'
+        $id = New-Item-InState $F 2
+        Write-WorkFile $F $id 'plan.md' $script:FullPlan
+        Write-Profile $F $id
+        (Complete-Plan $F $id).G1.Result | Should -Be 'raised'
+    }
+
+    It 'raises G1 for a personal project while only assigned work is being built' {
+        $F = New-Fixture
+        Set-PersonalProjects $F 'grp/*'
+        $null = New-Item-InState $F 1 'BUILDING' 'corp/app'
+        $id = New-Item-InState $F 2
+        Write-WorkFile $F $id 'plan.md' $script:FullPlan
+        Write-Profile $F $id
+        (Complete-Plan $F $id).G1.Result | Should -Be 'raised'
+    }
+
+    It 'queues a personal project plan behind another personal build (maxActivePersonalBuilds, default 1)' {
+        $F = New-Fixture
+        Set-PersonalProjects $F 'grp/*'
+        $busy = New-Item-InState $F 1 'BUILDING'
+        $id = New-Item-InState $F 2
+        Write-WorkFile $F $id 'plan.md' $script:FullPlan
+        Write-Profile $F $id
+        $r = Complete-Plan $F $id
+        $r.G1.Result | Should -Be 'queued'
+        $r.G1.ActiveBuilds | Should -Be @($busy)
+        Get-Content -Raw (Join-Path $F.Office 'work' $id 'thread.md') | Should -Match 'personal build slot is taken \(.*; maxActivePersonalBuilds 1\)'
+    }
+
     It 'blocks (blockedBy builder) when <Name>' -ForEach @(
         @{ Name = 'plan.md lacks a section'; Plan = 'no-tasks'; Profile = $true; Reply = 'done'; Expect = '*missing sections: 任務清單*' }
         @{ Name = 'there is no plan.md'; Plan = $null; Profile = $true; Reply = 'done'; Expect = '*missing sections*' }
         @{ Name = 'the profile draft is missing'; Plan = 'full'; Profile = $false; Reply = 'done'; Expect = '*project-profile.json is missing*' }
-        @{ Name = 'the Builder reports blocked'; Plan = 'full'; Profile = $true; Reply = 'blocked'; Expect = 'need the SMTP owner' }
+        @{ Name = 'the Builder reports blocked'; Plan = 'full'; Profile = $true; Reply = 'blocked'; Expect = 'need the disk owner' }
         @{ Name = 'the reply is unparseable'; Plan = 'full'; Profile = $true; Reply = 'garbage'; Expect = 'Unparseable*' }
     ) {
         $F = New-Fixture
@@ -423,7 +501,7 @@ Describe 'Invoke-OfficeG1Ruling' {
         $p = New-PlannedWithG1 $F
         $repoBefore = Get-RepoSnapshot $F.Repo
         $configBefore = [IO.File]::ReadAllBytes($F.ConfigPath)
-        $r = Invoke-OfficeG1Ruling -OfficeRoot $F.Office -Id $p.Id -DecisionId $p.Decision -Choice 2 -Note 'split the SMTP check' -ConfigPath $F.ConfigPath -Now $script:T0
+        $r = Invoke-OfficeG1Ruling -OfficeRoot $F.Office -Id $p.Id -DecisionId $p.Decision -Choice 2 -Note 'split the disk check' -ConfigPath $F.ConfigPath -Now $script:T0
         $r.State | Should -Be 'PLANNED'
         $r.PlanNeedsReview | Should -BeTrue
         $s = Get-OfficeWorkItem -OfficeRoot $F.Office -Id $p.Id
@@ -434,7 +512,7 @@ Describe 'Invoke-OfficeG1Ruling' {
         $after.Worktrees | Should -Be $repoBefore.Worktrees
         $after.Head | Should -Be $repoBefore.Head
         $after.Status | Should -Be $repoBefore.Status
-        Get-Content -Raw (Join-Path $F.Office 'work' $p.Id 'decisions' "$($p.Decision).md") | Should -Match 'Note: split the SMTP check'
+        Get-Content -Raw (Join-Path $F.Office 'work' $p.Id 'decisions' "$($p.Decision).md") | Should -Match 'Note: split the disk check'
     }
 
     It 'option 3 (not approved, park): PARKED, config unchanged' {
@@ -482,6 +560,16 @@ Describe 'Invoke-OfficeG1Ruling' {
         $s.state | Should -Be 'PLANNED'
         $s.pendingDecision | Should -Be $p.Decision
         [IO.File]::ReadAllBytes($F.ConfigPath) | Should -Be $configBefore
+    }
+
+    It 'approves although a build of the other lane is running, and keeps personalProjects out of office.json' {
+        $F = New-Fixture
+        Set-PersonalProjects $F 'me/*'
+        $p = New-PlannedWithG1 $F
+        $null = New-Item-InState $F 2 'BUILDING' 'me/tool'
+        $r = Invoke-OfficeG1Ruling -OfficeRoot $F.Office -Id $p.Id -DecisionId $p.Decision -Choice 1 -ConfigPath $F.ConfigPath -Now $script:T0
+        $r.State | Should -Be 'BUILDING'
+        Get-Content -Raw $F.ConfigPath | Should -Not -Match 'personalProjects'
     }
 
     It 'refuses a decision that is not G1, or not pending' {
@@ -559,6 +647,63 @@ Describe 'Complete-OfficeIntake records who blocked' {
         $reply = "x`n``````yaml`noutcome: blocked`nsummary: ""q""`nnext: []`n```````n"
         $null = Complete-OfficeIntake -OfficeRoot $F.Office -Id $id -ReplyText $reply -Now $script:T0
         (Get-OfficeWorkItem -OfficeRoot $F.Office -Id $id).blockedBy | Should -Be 'intake'
+    }
+}
+
+Describe 'Complete-OfficeIntake checks the project profile draft' {
+    BeforeAll {
+        $script:FullBrief = "# Brief`n## 摘要`n## 排序依據`n## 發現於`n## 驗收條件草稿`n## 範圍`n## 相關程式碼`n## 風險標記`n## 待釐清問題`n"
+        $script:IntakeDone = "x`n``````yaml`noutcome: done`nsummary: ""brief ready""`nnext: [builder]`n```````n"
+    }
+
+    It 'blocks a done reply whose profile draft has an unescaped Windows path' {
+        $F = New-Fixture
+        $id = New-Item-InState $F 31 'NEW'
+        Write-WorkFile $F $id 'brief.md' $script:FullBrief
+        Write-WorkFile $F $id 'project-profile.json' "{`n  ""match"": ""grp/proj"",`n  ""repoPath"": ""C:\Users\me\repo"",`n  ""baseBranch"": ""main"",`n  ""commands"": { ""build"": null, ""test"": null }`n}`n"
+        $r = Complete-OfficeIntake -OfficeRoot $F.Office -Id $id -ReplyText $script:IntakeDone -Config (Get-Config $F) -Now $script:T0
+        $r.Result | Should -Be 'blocked'
+        $r.State | Should -Be 'BLOCKED'
+        $r.ProfileErrors[0] | Should -BeLike 'project-profile.json is not valid JSON*'
+        $r.Reason | Should -BeLike 'project-profile.json: *not valid JSON*'
+        (Get-OfficeWorkItem -OfficeRoot $F.Office -Id $id).blockedBy | Should -Be 'intake'
+        Get-Content -Raw -Encoding utf8 (Join-Path $F.Office 'work' $id 'thread.md') | Should -BeLike '*NEW -> BLOCKED: project-profile.json*'
+    }
+
+    It 'moves to BRIEFED when the profile draft is valid' {
+        $F = New-Fixture
+        $id = New-Item-InState $F 32 'NEW'
+        Write-WorkFile $F $id 'brief.md' $script:FullBrief
+        Write-Profile $F $id
+        $r = Complete-OfficeIntake -OfficeRoot $F.Office -Id $id -ReplyText $script:IntakeDone -Config (Get-Config $F) -Now $script:T0
+        $r.Result | Should -Be 'done'
+        $r.State | Should -Be 'BRIEFED'
+        $r.ProfileErrors.Count | Should -Be 0
+    }
+
+    It 'does not need a profile for a registered project that has a baseBranch' {
+        $F = New-Fixture
+        $c = Get-Config $F
+        $c.projects[0].baseBranch = 'main'
+        $id = New-Item-InState $F 33 'NEW'
+        Write-WorkFile $F $id 'brief.md' $script:FullBrief
+        $r = Complete-OfficeIntake -OfficeRoot $F.Office -Id $id -ReplyText $script:IntakeDone -Config $c -Now $script:T0
+        $r.Result | Should -Be 'done'
+        $r.ProfileErrors.Count | Should -Be 0
+    }
+
+    It 'reports profileErrors from intake-complete.ps1' {
+        $F = New-Fixture
+        $id = New-Item-InState $F 34 'NEW'
+        Write-WorkFile $F $id 'brief.md' $script:FullBrief
+        Write-WorkFile $F $id 'project-profile.json' '{ not json'
+        $reply = Join-Path $F.Root 'intake-reply.md'
+        [IO.File]::WriteAllText($reply, $script:IntakeDone, $script:Utf8)
+        $out = pwsh -NoProfile -File (Join-Path $script:RepoRoot 'scripts' 'intake-complete.ps1') -Id $id -ReplyFile $reply `
+            -OfficeRoot $F.Office -ConfigPath $F.ConfigPath | ConvertFrom-Json
+        $out.ok | Should -BeTrue
+        $out.state | Should -Be 'BLOCKED'
+        @($out.profileErrors)[0] | Should -BeLike 'project-profile.json is not valid JSON*'
     }
 }
 

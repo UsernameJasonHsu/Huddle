@@ -4,6 +4,8 @@ $ErrorActionPreference = 'Stop'
 $script:RepoRoot = Split-Path -Parent $PSScriptRoot
 $script:Utf8NoBom = [Text.UTF8Encoding]::new($false)
 
+Import-Module (Join-Path $PSScriptRoot 'Vault.psm1')
+
 # --- State machine (SPEC §3.3) ------------------------------------------------------------------
 
 $script:States = @(
@@ -63,9 +65,36 @@ function Test-OfficeTransition {
 
 # --- Config -------------------------------------------------------------------------------------
 
+# `personalProjects` (which projects are my own, not assigned work) is not an office.json key: it is
+# read from work-items.json next to the office config, the one place that list is kept, so the brief
+# and the build slots agree. No such file or key means no personal lane.
 function Get-OfficeConfig {
-    param([string]$Path = (Join-Path $script:RepoRoot 'config/office.json'))
+    param(
+        [string]$Path = (Join-Path $script:RepoRoot 'config/office.json'),
+        [string]$WorkItemsPath = (Join-Path (Split-Path -Parent $Path) 'work-items.json')
+    )
     $c = Get-Content -Raw -Encoding utf8 -LiteralPath $Path | ConvertFrom-Json -AsHashtable
+
+    $c['personalProjects'] = @()
+    if (Test-Path -LiteralPath $WorkItemsPath) {
+        $w = Get-Content -Raw -Encoding utf8 -LiteralPath $WorkItemsPath | ConvertFrom-Json -AsHashtable
+        if ($w.ContainsKey('personalProjects')) { $c['personalProjects'] = @($w['personalProjects'] | Where-Object { $_ }) }
+    }
+    if ($c.ContainsKey('maxActivePersonalBuilds') -and
+        ($c['maxActivePersonalBuilds'] -isnot [long] -and $c['maxActivePersonalBuilds'] -isnot [int] -or $c['maxActivePersonalBuilds'] -lt 1)) {
+        throw "office config: maxActivePersonalBuilds must be a positive integer (got '$($c['maxActivePersonalBuilds'])')."
+    }
+    # SPEC §3.13: optional. Only the type is checked here; whether the file is there is checked where
+    # an agent is about to read it (Get-OfficeReviewBaseline), so a moved file does not break the brief.
+    if ($c.ContainsKey('reviewBaselinePath') -and
+        ($c['reviewBaselinePath'] -isnot [string] -or [string]::IsNullOrWhiteSpace($c['reviewBaselinePath']))) {
+        throw "office config: reviewBaselinePath must be a non-empty string (got '$($c['reviewBaselinePath'])'). Remove the key to turn the review baseline off."
+    }
+    # SPEC §3.15: optional, same idea. Whether the folder is there is checked on export (Get-OfficeVaultPath).
+    if ($c.ContainsKey('vaultPath') -and
+        ($c['vaultPath'] -isnot [string] -or -not [IO.Path]::IsPathFullyQualified($c['vaultPath']))) {
+        throw "office config: vaultPath must be an absolute path (got '$($c['vaultPath'])'). Remove the key to turn the vault export off."
+    }
 
     foreach ($key in 'workspaceRoot', 'unknownProject', 'maxAutoRounds', 'maxActiveBuilds', 'retentionDays', 'projects') {
         if (-not $c.ContainsKey($key)) { throw "office config '$Path' is missing required key '$key'." }
@@ -82,8 +111,295 @@ function Get-OfficeConfig {
         foreach ($key in 'match', 'repoPath', 'baseBranch', 'commands') {
             if (-not $p.ContainsKey($key)) { throw "office config: a project entry is missing '$key'." }
         }
+        $cmds = $p['commands']
+        if ($cmds -is [Collections.IDictionary]) {
+            try {
+                if ($cmds.Contains('test')) { $null = ConvertTo-OfficeTestParts $cmds['test'] }
+                if ($cmds.Contains('testFast')) { $null = Assert-OfficeOneLineCommand $cmds['testFast'] 'commands.testFast' -AllowNull }
+                if ($cmds.Contains('preview')) { $null = ConvertTo-OfficePreview $cmds['preview'] }
+                if ($cmds.Contains('testIgnore')) { $null = ConvertTo-OfficeTestIgnore $cmds['testIgnore'] }
+            }
+            catch { throw "office config: project '$($p['match'])': $($_.Exception.Message)" }
+        }
     }
     $c
+}
+
+# The review baseline (SPEC §3.13): a list of rules the Builder answers in plan.md and that Security
+# and the Reviewer cite by id. Returns $null when `reviewBaselinePath` is not configured, otherwise
+# { path }. A configured path whose file is missing throws: the agents would otherwise work without
+# the list and nothing would say so.
+function Get-OfficeReviewBaseline {
+    param([Parameter(Mandatory)][hashtable]$Config)
+    if (-not $Config.ContainsKey('reviewBaselinePath')) { return $null }
+    $path = [string]$Config['reviewBaselinePath']
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        throw "office config: reviewBaselinePath '$path' does not exist. Fix the path, or remove the key to turn the review baseline off."
+    }
+    [ordered]@{ path = (Resolve-Path -LiteralPath $path).Path }
+}
+
+# --- Obsidian vault (SPEC §3.15) -----------------------------------------------------------------
+
+# The vault folder, or $null when `vaultPath` is not configured. A configured folder that is missing
+# throws instead of being created: a moved vault must not be replaced by an empty one without a word.
+function Get-OfficeVaultPath {
+    param([Parameter(Mandatory)][hashtable]$Config)
+    if (-not $Config.ContainsKey('vaultPath')) { return $null }
+    $path = [string]$Config['vaultPath']
+    if (-not (Test-Path -LiteralPath $path -PathType Container)) {
+        throw "office config: vaultPath '$path' does not exist. Fix the path or create the folder, or remove the key to turn the vault export off."
+    }
+    (Resolve-Path -LiteralPath $path).ProviderPath
+}
+
+# Writes one work item's page and replay page into the vault (Export-VaultPage). $null when no vault is
+# configured; throws when the export fails.
+function Export-OfficeWorkItem {
+    param(
+        [Parameter(Mandatory)][string]$OfficeRoot,
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][string]$Id,
+        [switch]$DryRun
+    )
+    $vault = Get-OfficeVaultPath -Config $Config
+    if (-not $vault) { return $null }
+    $s = Get-OfficeWorkItem -OfficeRoot $OfficeRoot -Id $Id
+    $workDir = Join-Path $OfficeRoot 'work' $s.id
+    $planned = @(Get-OfficePlannedPaths $workDir | Where-Object Source -CEQ 'plan' | ForEach-Object Pattern)
+    Export-VaultPage -WorkDir $workDir -VaultPath $vault -PlannedPaths $planned -DryRun:$DryRun `
+        -RepoPath (Resolve-OfficeProject -Config $Config -ProjectPath $s.project).RepoPath
+}
+
+# Writes the office overview board of the vault.
+function Export-OfficeOverview {
+    param([Parameter(Mandatory)][string]$OfficeRoot, [Parameter(Mandatory)][string]$VaultPath)
+    $dirs = @(Get-ChildItem -LiteralPath (Join-Path $OfficeRoot 'work') -Directory | ForEach-Object FullName | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'status.json') })
+    $null = Export-VaultOverview -VaultPath $VaultPath -WorkDirs $dirs
+}
+
+# Brings the vault up to date: exports every work item past NEW whose files changed since its page was
+# written. The scripts that change a work item call this last, after the thread entries are in, so the
+# pages follow the stages. Returns nothing and never throws, because their JSON is what the caller reads:
+# failures go to office/vault-error.txt, which the office brief shows and the next clean pass removes.
+# The config is the one next to the office folder, so an office somewhere else (a test) never writes
+# into my vault.
+function Sync-OfficeVault {
+    param([Parameter(Mandatory)][string]$OfficeRoot)
+    $errorPath = Join-Path $OfficeRoot 'vault-error.txt'
+    $errors = [Collections.Generic.List[string]]::new()
+    try {
+        $configPath = [IO.Path]::Combine((Split-Path -Parent $OfficeRoot), 'config', 'office.json')
+        $workRoot = Join-Path $OfficeRoot 'work'
+        if (-not (Test-Path -LiteralPath $configPath) -or -not (Test-Path -LiteralPath $workRoot)) { return }
+        $config = Get-OfficeConfig -Path $configPath
+        $vault = Get-OfficeVaultPath -Config $config
+        if ($vault) {
+            foreach ($dir in Get-ChildItem -LiteralPath $workRoot -Directory) {
+                if (-not (Test-Path -LiteralPath (Join-Path $dir.FullName 'status.json'))) { continue }
+                try {
+                    if ((Test-VaultPageStale -WorkDir $dir.FullName -VaultPath $vault) -and
+                        (Get-OfficeWorkItem -OfficeRoot $OfficeRoot -Id $dir.Name).state -cne 'NEW') {
+                        $null = Export-OfficeWorkItem -OfficeRoot $OfficeRoot -Config $config -Id $dir.Name
+                    }
+                }
+                catch { $errors.Add("$($dir.Name): $($_.Exception.Message)") }
+            }
+            try { Export-OfficeOverview -OfficeRoot $OfficeRoot -VaultPath $vault }
+            catch { $errors.Add("overview: $($_.Exception.Message)") }
+        }
+    }
+    catch { $errors.Add($_.Exception.Message) }
+    try {
+        if ($errors.Count) { [IO.File]::WriteAllText($errorPath, ($errors -join "`n"), $script:Utf8NoBom) }
+        elseif (Test-Path -LiteralPath $errorPath) { Remove-Item -LiteralPath $errorPath -Force }
+    }
+    catch { }
+}
+
+# The export right after a delivery. Never throws: the MR is open and recorded, and the retention pass
+# exports again before it deletes anything. Returns the export result, { result: failed, error }, or $null.
+function Export-OfficeDelivered {
+    param(
+        [Parameter(Mandatory)][string]$OfficeRoot,
+        [Parameter(Mandatory)][string]$Id,
+        [Parameter(Mandatory)][string]$ConfigPath
+    )
+    try {
+        $config = Get-OfficeConfig -Path $ConfigPath
+        $result = Export-OfficeWorkItem -OfficeRoot $OfficeRoot -Config $config -Id $Id
+        if ($result) { Export-OfficeOverview -OfficeRoot $OfficeRoot -VaultPath (Get-OfficeVaultPath -Config $config) }
+        $result
+    }
+    catch { [ordered]@{ result = 'failed'; error = $_.Exception.Message } }
+}
+
+# --- Test commands (SPEC §3.12) -----------------------------------------------------------------
+
+# Cache key of a test run (SPEC §3.12): the commands as configured (placeholders not yet replaced, so
+# the per-run JUnit folder does not change it), the tier ('fast', 'full' or 'baseline') and the base commit.
+function Get-OfficeTestCommandHash {
+    param(
+        [Parameter(Mandatory)][object[]]$Parts,
+        [Parameter(Mandatory)][string]$Tier,
+        [string]$Base,
+        # commands.testIgnore, for a run that selects parts by it; left out of the key when empty, so
+        # the hash of a project without it is what it was.
+        [string[]]$Ignore
+    )
+    $key = [ordered]@{ tier = $Tier; base = $Base; parts = @($Parts | ForEach-Object { [ordered]@{ name = $_.name; run = $_.run; paths = @($_.paths); junit = $_.junit } }) }
+    if (@($Ignore).Count) { $key.ignore = @($Ignore) }
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($key | ConvertTo-Json -Depth 6 -Compress))
+    ([Security.Cryptography.SHA256]::HashData($bytes) | ForEach-Object { $_.ToString('x2') }) -join ''
+}
+
+# Where the baseline of a project's base commit lives (SPEC §3.12, T25): the record is
+# <workspaceRoot>\baselines\<project-slug>-<base8>.json; the detached worktree it runs in has the same
+# name without .json and exists only while the baseline runs. Shared by every work item on that base.
+function Get-OfficeBaselinePath {
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][string]$ProjectPath, [Parameter(Mandatory)][string]$Base)
+    $null = Split-ProjectPath $ProjectPath
+    if ($Base -cnotmatch '^[0-9a-f]{40}$') { throw "Base commit '$Base' is not a full sha." }
+    $slug = ($ProjectPath.ToLowerInvariant() -replace '[^a-z0-9._-]+', '-').Trim('-')
+    [IO.Path]::Combine((Get-WorkspaceRoot $Config), 'baselines', "$slug-$($Base.Substring(0, 8))")
+}
+
+# The saved baseline for a project's base commit, when it was made with the project's current
+# commands.test (an older command's baseline does not count). $null when there is none.
+function Get-OfficeBaselineRecord {
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][string]$ProjectPath, [AllowNull()][string]$Base)
+    if (-not $Base) { return $null }
+    $p = Resolve-OfficeProject -Config $Config -ProjectPath $ProjectPath
+    if (-not $p.Registered -or $p.Project.commands -isnot [Collections.IDictionary]) { return $null }
+    $parts = @(ConvertTo-OfficeTestParts $p.Project.commands['test'])
+    if (-not $parts.Count) { return $null }
+    $path = "$(Get-OfficeBaselinePath -Config $Config -ProjectPath $ProjectPath -Base $Base).json"
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    try { $r = Get-Content -Raw -Encoding utf8 -LiteralPath $path | ConvertFrom-Json -AsHashtable -DateKind String }
+    catch { return $null }
+    if ($r['commandHash'] -cne (Get-OfficeTestCommandHash -Parts $parts -Tier 'baseline' -Base $Base)) { return $null }
+    $r.recordPath = $path
+    $r
+}
+
+# The run-tests.ps1 records already saved for a HEAD (office/work/<id>/test-runs/<head8>-<tier>.json),
+# as { tier, status, head, parts: [ { name, status } ], recordPath }. Nothing for a null HEAD or no folder.
+function Get-OfficeTestRunRecords {
+    param([Parameter(Mandatory)][string]$WorkDir, [AllowNull()][string]$Head)
+    if (-not $Head -or $Head.Length -lt 8) { return }
+    $dir = Join-Path $WorkDir 'test-runs'
+    if (-not (Test-Path -LiteralPath $dir)) { return }
+    foreach ($tier in 'fast', 'full') {
+        $path = Join-Path $dir "$($Head.Substring(0, 8))-$tier.json"
+        if (-not (Test-Path -LiteralPath $path)) { continue }
+        try { $r = Get-Content -Raw -Encoding utf8 -LiteralPath $path | ConvertFrom-Json -AsHashtable -DateKind String }
+        catch { continue }
+        if ($r['head'] -cne $Head) { continue }
+        [ordered]@{
+            tier       = $tier
+            status     = $r['status']
+            head       = $r['head']
+            parts      = @(@($r['parts']) | ForEach-Object { [ordered]@{ name = $_['name']; status = $_['status'] } })
+            recordPath = $path
+        }
+    }
+}
+
+function Assert-OfficeOneLineCommand {
+    param([AllowNull()]$Value, [string]$What, [switch]$AllowNull)
+    if ($null -eq $Value) {
+        if ($AllowNull) { return $null }
+        throw "$What must be a one-line command."
+    }
+    if ($Value -isnot [string] -or -not $Value.Trim() -or $Value -match '[\r\n]') { throw "$What must be a one-line command." }
+    $Value
+}
+
+# commands.preview (optional): how to start a preview of a READY build for my manual check, e.g. the
+# frontend dev server from the worktree on its own port. { start, stop, url }: start and stop are
+# one-line shell commands run from the worktree (placeholders {worktree} and {id}); start must return
+# (e.g. `docker run -d`); url is where I open it. null gives $null. Throws on anything else.
+function ConvertTo-OfficePreview {
+    param([AllowNull()]$Preview)
+    if ($null -eq $Preview) { return $null }
+    if ($Preview -isnot [Collections.IDictionary]) { throw 'commands.preview must be an object with start, stop and url.' }
+    foreach ($k in $Preview.Keys) { if ($k -cnotin 'start', 'stop', 'url') { throw "commands.preview: unknown key '$k'." } }
+    $start = Assert-OfficeOneLineCommand $Preview['start'] 'commands.preview.start'
+    $stop = Assert-OfficeOneLineCommand $Preview['stop'] 'commands.preview.stop'
+    $url = $Preview['url']
+    if ($url -isnot [string] -or $url -notmatch '^https?://[^\s]+$') { throw 'commands.preview.url must be an http(s) URL.' }
+    [ordered]@{ start = $start; stop = $stop; url = $url }
+}
+
+# commands.testIgnore (optional): git pathspec globs of files whose change needs no test run, e.g.
+# docs/**. A full run leaves them out when it picks the parts to run (Select-OfficeTestParts, SPEC
+# §3.12). A pattern that matches every file is refused: it would turn the tests off. null gives an
+# empty list. Throws on anything else.
+function ConvertTo-OfficeTestIgnore {
+    param([AllowNull()]$Ignore)
+    if ($null -eq $Ignore) { return }
+    if ($Ignore -is [string] -or $Ignore -is [Collections.IDictionary]) { throw 'commands.testIgnore must be a list of path patterns.' }
+    $seen = @{}
+    foreach ($pat in @($Ignore)) {
+        if ($pat -isnot [string] -or -not $pat.Trim() -or $pat -match '[\r\n,]' -or $pat.StartsWith('/') -or $pat -match '(^|/)\.\.(/|$)') {
+            throw "commands.testIgnore has an invalid path pattern '$pat'."
+        }
+        $p = $pat.Trim()
+        if ($p -cmatch '^\*\*(/\*\*?)?$') { throw "commands.testIgnore: '$p' matches every file and would skip every test." }
+        if ($seen.ContainsKey($p)) { continue }
+        $seen[$p] = $true
+        $p
+    }
+}
+
+# commands.test as a list of parts. A string is one part named 'all' with no paths and no junit (the
+# old form, unchanged). A list holds { name, run, paths?, junit? }:
+#   name   lower-case letters, digits, '-' or '_'; unique
+#   run    one-line shell command, run from the worktree; may use {base} and {junitDir}
+#   paths  git pathspec globs relative to the repo root (used by T24 to skip untouched parts)
+#   junit  file name under {junitDir} the command writes JUnit XML to; unique
+# null gives an empty list. Throws on anything else.
+function ConvertTo-OfficeTestParts {
+    param([AllowNull()]$Test)
+    if ($null -eq $Test) { return }
+    if ($Test -is [string]) {
+        $run = Assert-OfficeOneLineCommand $Test 'commands.test'
+        return [ordered]@{ name = 'all'; run = $run; paths = @(); junit = $null }
+    }
+    $items = @($Test)
+    if ($items.Count -eq 0) { throw 'commands.test: the part list is empty.' }
+    $names = @{}; $junits = @{}
+    $parts = foreach ($it in $items) {
+        if ($it -isnot [Collections.IDictionary]) { throw 'commands.test: each part must be an object with name and run.' }
+        foreach ($k in $it.Keys) { if ($k -cnotin 'name', 'run', 'paths', 'junit') { throw "commands.test: unknown part key '$k'." } }
+        $name = $it['name']
+        if ($name -isnot [string] -or $name -cnotmatch '^[a-z0-9][a-z0-9_-]*$') {
+            throw "commands.test: part name '$name' must be lower-case letters, digits, '-' or '_'."
+        }
+        if ($names.ContainsKey($name)) { throw "commands.test: duplicate part name '$name'." }
+        $names[$name] = $true
+        $run = Assert-OfficeOneLineCommand $it['run'] "commands.test part '$name'"
+        $paths = @()
+        if ($it.Contains('paths') -and $null -ne $it['paths']) {
+            $paths = @($it['paths'])
+            foreach ($pat in $paths) {
+                if ($pat -isnot [string] -or -not $pat.Trim() -or $pat -match '[\r\n]' -or $pat.StartsWith('/') -or $pat -match '(^|/)\.\.(/|$)') {
+                    throw "commands.test: part '$name' has an invalid path pattern '$pat'."
+                }
+            }
+        }
+        $junit = $null
+        if ($it.Contains('junit') -and $null -ne $it['junit']) {
+            $junit = $it['junit']
+            if ($junit -isnot [string] -or $junit -cnotmatch '^[A-Za-z0-9_.-]+\.xml$') {
+                throw "commands.test: part '$name' junit must be a file name ending in .xml."
+            }
+            if ($junits.ContainsKey($junit)) { throw "commands.test: two parts write the same junit file '$junit'." }
+            $junits[$junit] = $true
+        }
+        [ordered]@{ name = $name; run = $run; paths = $paths; junit = $junit }
+    }
+    $parts
 }
 
 # --- Work item storage --------------------------------------------------------------------------
@@ -126,7 +442,7 @@ function Get-WorkspaceRoot([hashtable]$Config) {
 }
 
 # Clone location for a project that is not in the registry: <workspaceRoot>\repos\<namespace>\<project>.
-# Nested namespaces become nested folders: tools/portal/portal -> repos\tools\portal\portal.
+# Nested namespaces become nested folders: corp/portal/portal -> repos\corp\portal\portal.
 function Get-OfficeClonePath {
     param(
         [Parameter(Mandatory)][hashtable]$Config,
@@ -273,6 +589,7 @@ function Set-OfficeWorkItemState {
     $path = Get-StatusPath $OfficeRoot $Id
     $s = Get-OfficeWorkItem -OfficeRoot $OfficeRoot -Id $Id
     $from = $s.state
+    if ($s['abandonedAt']) { throw "'$Id' was abandoned at $($s['abandonedAt']); it does not change state any more." }
     if (-not (Test-OfficeTransition -From $from -To $State -DecisionId $DecisionId -ResumeTo $s.resumeTo)) {
         $hint = if ($from -cin $script:HoldStates) { " (it can only resume to '$($s.resumeTo)')" }
                 elseif ($State -ceq 'READY' -or ($from -cin 'PLANNED', 'READY' -and $State -ceq 'BUILDING')) { ' (a gate decision id is required)' }
@@ -338,8 +655,43 @@ function Add-OfficeThreadEntry {
 
 # --- Summary ------------------------------------------------------------------------------------
 
+# Where the watchdog (SPEC §3.16) writes summary.json after each pass: HUDDLE_WATCHDOG_HOME, else
+# %LOCALAPPDATA%\huddle-watchdog. The office never writes there.
+function Get-OfficeWatchdogSummaryPath {
+    $homeDir = if ($env:HUDDLE_WATCHDOG_HOME) { $env:HUDDLE_WATCHDOG_HOME }
+               elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'huddle-watchdog' }
+               else { return $null }
+    Join-Path $homeDir 'summary.json'
+}
+
+# The watchdog's last pass as the office brief shows it, or $null when it was never set up.
+# A file that cannot be read is reported, not thrown: the brief never fails on the watchdog.
+function Read-OfficeWatchdogSummary {
+    param([string]$Path, [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    try {
+        $data = Get-Content -Raw -Encoding utf8 -LiteralPath $Path | ConvertFrom-Json -AsHashtable -DateKind String
+        $last = [DateTimeOffset]::Parse("$($data['lastScanAt'])", [Globalization.CultureInfo]::InvariantCulture)
+        [pscustomobject]@{
+            LastScanAt   = $last
+            MinutesSince = [int][Math]::Floor(($Now - $last).TotalMinutes)
+            Incidents    = @($data['incidents'] | Where-Object { $_ })
+            Error        = $null
+        }
+    }
+    catch {
+        [pscustomobject]@{ LastScanAt = $null; MinutesSince = $null; Incidents = @(); Error = "$($_.Exception.Message)" }
+    }
+}
+
 function Get-OfficeSummary {
-    param([Parameter(Mandatory)][string]$OfficeRoot)
+    param(
+        [Parameter(Mandatory)][string]$OfficeRoot,
+        # Only the office brief passes it (office-brief.ps1, session-brief.ps1); other callers and
+        # the tests see no watchdog unless they name a file.
+        [string]$WatchdogSummaryPath,
+        [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow
+    )
     $workDir = Join-Path $OfficeRoot 'work'
     $items = @()
     if (Test-Path -LiteralPath $workDir) {
@@ -356,6 +708,7 @@ function Get-OfficeSummary {
                         Warning         = $s['purgeWarning']
                         Mr              = $s['mr']
                         WaitsFor        = @(@($s['waitsFor']) | Where-Object { $_ })
+                        Abandoned       = $s['abandonedAt']
                     }
                 } |
                 Where-Object State -CNE 'PURGED' |
@@ -365,7 +718,33 @@ function Get-OfficeSummary {
         Idle                 = $items.Count -eq 0
         Items                = $items
         PendingDecisionCount = @($items | Where-Object { $null -ne $_.PendingDecision }).Count
+        VaultError           = $(
+            $vaultError = Join-Path $OfficeRoot 'vault-error.txt'
+            if (Test-Path -LiteralPath $vaultError) { (Get-Content -Encoding utf8 -LiteralPath $vaultError) -join '; ' } else { $null }
+        )
+        Watchdog             = Read-OfficeWatchdogSummary -Path $WatchdogSummaryPath -Now $Now
     }
+}
+
+# Lines about the watchdog for the office brief: each open incident, or that its last pass is old.
+# Shadow mode: these are observations for me, nothing was stopped (SPEC §3.16).
+$script:WatchdogStaleMinutes = 15
+function Format-OfficeWatchdogLines($Watchdog) {
+    if ($null -eq $Watchdog) { return @() }
+    if ($Watchdog.Error) { return @("Watchdog: summary.json could not be read: $($Watchdog.Error)") }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $open = @($Watchdog.Incidents)
+    if ($open.Count) {
+        $lines.Add("Watchdog (shadow mode, nothing was stopped): $($open.Count) open incident(s); details with ``pwsh -NoProfile -File scripts/watchdog.ps1 report``.")
+        foreach ($i in $open) {
+            $ack = if ($i['status'] -ceq 'acknowledged') { ' [acknowledged]' } else { '' }
+            $lines.Add("- $($i['id']) $($i['rule']) $($i['level']) ($($i['riskScore'])): $($i['item']) $($i['role']): $($i['text'])$ack")
+        }
+    }
+    if ($Watchdog.MinutesSince -gt $script:WatchdogStaleMinutes) {
+        $lines.Add("Watchdog: last pass $($Watchdog.MinutesSince) min ago ($($Watchdog.LastScanAt.ToLocalTime().ToString('MM-dd HH:mm'))), so it is not watching now. Start it with ``pwsh -NoProfile -File scripts/watchdog.ps1 watch``.")
+    }
+    $lines.ToArray()
 }
 
 # The MR column of the office brief (T20): what the last read of the delivered MR found.
@@ -430,7 +809,11 @@ function Format-OfficeBrief {
             # T21: what the work item waits for, and a reminder once nothing is left to wait for.
             $waits = @($i.PSObject.Properties['WaitsFor'] ? $i.WaitsFor : @())
             $unmet = @($waits | Where-Object { -not $_['metAt'] })
-            $state = if ($unmet.Count) { "$($i.State) (waits for $(($unmet | ForEach-Object { Format-OfficeMrRef $_ }) -join ', '))" } else { $i.State }
+            # An abandoned item keeps its state (Stop-OfficeWorkItem); the mark says it is finished.
+            $abandoned = $i.PSObject.Properties['Abandoned'] -and $i.Abandoned
+            $state = if ($abandoned) { "$($i.State) (abandoned)" }
+                     elseif ($unmet.Count) { "$($i.State) (waits for $(($unmet | ForEach-Object { Format-OfficeMrRef $_ }) -join ', '))" }
+                     else { $i.State }
             $context.Add("| $($i.Reference) | $title | $state | $decision | $mrCell |")
             $pending = if ($null -ne $i.PendingDecision) { "  decision #$($i.PendingDecision) pending" } else { '' }
             $mrText = if ($mrCell -cne '-') { "  $mrCell" } else { '' }
@@ -442,16 +825,26 @@ function Format-OfficeBrief {
                 $display.Add("    warning: $w")
             }
             $metWaits = @($waits | Where-Object { $_['metAt'] })
-            if ($unmet.Count -eq 0 -and $metWaits.Count -and $i.State -cin 'NEW', 'BRIEFED') {
+            if (-not $abandoned -and $unmet.Count -eq 0 -and $metWaits.Count -and $i.State -cin 'NEW', 'BRIEFED') {
                 $line = "$(($metWaits | ForEach-Object { Format-OfficeMrRef $_ }) -join ', ') merged: $($i.Reference) no longer waits and is ready for /huddle-take."
                 $warnings.Add($line)
                 $display.Add("    $line")
             }
         }
+        if ($Summary.PSObject.Properties['VaultError'] -and $Summary.VaultError) {
+            $warnings.Add("Warning: the last vault export failed (SPEC §3.15): $($Summary.VaultError)")
+            $display.Add("  warning: vault export failed: $($Summary.VaultError)")
+        }
         foreach ($w in $warnings) {
             $context.Add('')
             $context.Add($w)
         }
+    }
+    $watchdog = @(Format-OfficeWatchdogLines ($Summary.PSObject.Properties['Watchdog'] ? $Summary.Watchdog : $null))
+    if ($watchdog.Count) {
+        $context.Add('')
+        foreach ($l in $watchdog) { $context.Add($l) }
+        foreach ($l in $watchdog) { $display.Add("  $l") }
     }
     [pscustomobject]@{ Context = $context.ToArray(); Display = $display.ToArray() }
 }
@@ -875,6 +1268,51 @@ function Resolve-OfficeBaseCommit {
     [pscustomobject]@{ BaseRef = $baseRef; BaseCommit = @(Invoke-OfficeGit $Repo @('rev-parse', "$baseRef^{commit}"))[0] }
 }
 
+# The commit a build's own change is measured from (SPEC §3.12): its base commit, or, once the branch has
+# merged newer commits of the base branch (for example `git merge origin/main` to resolve a conflict, or
+# a merge of another branch that contains them), the newest base-branch commit the build contains:
+# `git merge-base <head> origin/<baseBranch>` (the local <baseBranch> without a remote-tracking branch),
+# used only when the base commit is an ancestor of it. With -Head omitted the worktree as it is counts:
+# HEAD and, during an unfinished merge, MERGE_HEAD. What a merge brought in from the base branch is then
+# not counted as the item's change: not by the changed files a test run selects, not by the hidden-
+# character scan, not by the baseline it is compared with. Any doubt gives the base commit.
+function Get-OfficeDiffBase {
+    param(
+        [Parameter(Mandatory)][string]$Worktree,
+        [Parameter(Mandatory)][string]$BaseCommit,
+        [AllowNull()][string]$BaseBranch,
+        [string]$Head
+    )
+    if (-not $BaseBranch -or -not (Test-Path -LiteralPath $Worktree -PathType Container)) { return $BaseCommit }
+    $ref = if (Test-OfficeGitRef $Worktree "refs/remotes/origin/$BaseBranch") { "refs/remotes/origin/$BaseBranch" }
+    elseif (Test-OfficeGitRef $Worktree "refs/heads/$BaseBranch") { "refs/heads/$BaseBranch" }
+    else { return $BaseCommit }
+    $tips = @(if ($Head) { $Head } else { 'HEAD'; if (Test-OfficeGitRef $Worktree 'MERGE_HEAD') { 'MERGE_HEAD' } })
+    $best = $BaseCommit
+    foreach ($tip in $tips) {
+        $tipSha = "$(@(& git -C $Worktree rev-parse --verify --quiet "$tip^{commit}" 2>$null)[0])".Trim()
+        if ($LASTEXITCODE -ne 0 -or -not $tipSha) { continue }
+        $mb = "$(@(& git -C $Worktree merge-base $tipSha $ref 2>$null)[0])".Trim()
+        # A build tip that is itself on the base branch has no change of its own to measure from there;
+        # MERGE_HEAD on the base branch is what is being merged in.
+        if ($LASTEXITCODE -ne 0 -or $mb -cnotmatch '^[0-9a-f]{40}$' -or $mb -ceq $best) { continue }
+        if ($mb -ceq $tipSha -and $tip -cne 'MERGE_HEAD') { continue }
+        & git -C $Worktree merge-base --is-ancestor $best $mb 2>$null
+        if ($LASTEXITCODE -eq 0) { $best = $mb }
+    }
+    $best
+}
+
+# Get-OfficeDiffBase for a work item's build record ($null when it has no worktree or base commit yet).
+function Get-OfficeBuildDiffBase {
+    param([Parameter(Mandatory)][Collections.IDictionary]$Item, [Parameter(Mandatory)][hashtable]$Config, [string]$Head)
+    $build = $Item['build']
+    if (-not $build -or -not $build['worktree'] -or -not $build['baseCommit']) { return $null }
+    $p = Resolve-OfficeProject -Config $Config -ProjectPath $Item['project']
+    $branch = if ($p.Registered) { $p.Project.baseBranch }
+    Get-OfficeDiffBase -Worktree $build['worktree'] -BaseCommit $build['baseCommit'] -BaseBranch $branch -Head $Head
+}
+
 # Creates (or returns) the work item's worktree: <workspaceRoot>\worktrees\<project-slug>-<iid> on branch
 # huddle/<iid>-<slug>, started from origin/<baseBranch> (or the local <baseBranch> when there is no
 # remote-tracking branch). Only the registered repoPath's object store and refs gain the new branch and
@@ -1005,7 +1443,9 @@ function Test-OfficeBrief {
 
 # Applies the Intake agent's outcome to the work item (SPEC §3.8 step 6). Intake may only report
 # done or blocked; any other or unparseable outcome counts as blocked. 'done' also requires a
-# complete brief.md. Every result is recorded in thread.md.
+# complete brief.md and, when -Config is given and the project needs settings, a project-profile.json
+# that Read-OfficeProjectProfile accepts (the same check the Builder plan step makes later, so a bad
+# draft blocks Intake instead of the plan). Every result is recorded in thread.md.
 function Complete-OfficeIntake {
     param(
         [Parameter(Mandatory)][string]$OfficeRoot,
@@ -1013,21 +1453,31 @@ function Complete-OfficeIntake {
         [Parameter(Mandatory)][AllowEmptyString()][string]$ReplyText,
         # The issue's updated_at when Intake was dispatched (from huddle-take / huddle-tick prep).
         [string]$IssueUpdatedAt,
+        # config/office.json (Get-OfficeConfig); without it the profile draft is not checked.
+        [hashtable]$Config,
         [datetime]$Now = (Get-Date)
     )
     $item = Get-OfficeWorkItem -OfficeRoot $OfficeRoot -Id $Id
+    Assert-OfficeNotAbandoned $item
     if ($item.state -cne 'BLOCKED' -and $item.state -cnotin $script:BriefStates) {
         throw "Intake results cannot be applied to '$Id' in state $($item.state)."
     }
     $o = Get-AgentOutcome -Text $ReplyText -OfficeRoot $OfficeRoot -Id $Id -Agent 'intake' -Now $Now
     $briefPath = Join-Path (Get-WorkItemDir $OfficeRoot $Id) 'brief.md'
     $missing = @(Test-OfficeBrief -Path $briefPath)
+    $profileErrors = [string[]]@()
+    if ($null -ne $Config -and $o.Valid -and $o.Outcome -ceq 'done') {
+        $prof = Read-OfficeProjectProfile -Config $Config -ProjectPath $item.project `
+            -Path (Join-Path (Get-WorkItemDir $OfficeRoot $Id) 'project-profile.json')
+        if ($prof.Needed) { $profileErrors = [string[]]$prof.Errors }
+    }
 
     $result = 'blocked'
     $reason = $o.Summary
     if ($o.Valid) {
-        if ($o.Outcome -ceq 'done' -and $missing.Count -eq 0) { $result = 'done' }
-        elseif ($o.Outcome -ceq 'done') { $reason = "brief.md is missing sections: $($missing -join ', ')" }
+        if ($o.Outcome -ceq 'done' -and $missing.Count -eq 0 -and $profileErrors.Count -eq 0) { $result = 'done' }
+        elseif ($o.Outcome -ceq 'done' -and $missing.Count) { $reason = "brief.md is missing sections: $($missing -join ', ')" }
+        elseif ($o.Outcome -ceq 'done') { $reason = "project-profile.json: $($profileErrors -join '; ')" }
         elseif ($o.Outcome -cne 'blocked') { $reason = "Intake returned '$($o.Outcome)', which it may not use: $($o.Summary)" }
         Add-OfficeThreadEntry -OfficeRoot $OfficeRoot -Id $Id -From 'intake' -To 'office-manager' -Kind $o.Outcome `
             -Body $o.Summary -Refs 'brief.md' -Now $Now
@@ -1059,7 +1509,7 @@ function Complete-OfficeIntake {
     }
     [pscustomobject]@{
         Id = $Id; Result = $result; Reason = $reason; From = $item.state; State = $after.state
-        Valid = $o.Valid; MissingSections = [string[]]$missing
+        Valid = $o.Valid; MissingSections = [string[]]$missing; ProfileErrors = $profileErrors
     }
 }
 
@@ -1133,7 +1583,8 @@ function Set-OfficeIssueUpdatedAt {
 
 # --- Decisions (SPEC §3.4): office/work/<id>/decisions/<n>.json + <n>.md --------------------------
 
-$script:Gates = @('G1', 'G2', 'Clarify')
+# G3 appears only in records of what autopilot let through (SPEC §3.14); it is never left pending.
+$script:Gates = @('G1', 'G2', 'G3', 'Clarify')
 
 # Creates decision <n> (1, 2, ...) for a work item and marks it pending. The .json is the record the
 # scripts read; the .md is what /huddle and I read. Only one decision can be pending at a time.
@@ -1222,7 +1673,9 @@ function Resolve-OfficeDecision {
 $script:NotificationSummaryMax = 160
 $script:ClarifySummary = 'Work item is BLOCKED and waiting for your answer.'
 
+# A Jira stop (SPEC §3.14) has no work item: its id is 'jira:<KEY>' and its ledger is in office/jira/<KEY>/.
 function Get-NotificationLedgerPath([string]$OfficeRoot, [string]$Id) {
+    if ($Id -cmatch '^jira:([A-Z][A-Z0-9]+-\d+)$') { return Join-Path $OfficeRoot 'jira' $Matches[1] 'notifications.json' }
     Join-Path (Get-WorkItemDir $OfficeRoot $Id) 'notifications.json'
 }
 
@@ -1244,35 +1697,68 @@ function ConvertTo-NotificationSummary([string]$Text) {
 # Clarify), and work items that are BLOCKED without a pending decision (Clarify, e.g. Intake found a
 # blocking question). The card carries only the reference, the gate and a one-line summary; the
 # work item title, issue text, brief and decision context are never read into it.
+# Decision kinds autopilot raises when it stops (SPEC §3.14); their cards say so in the gate label.
+$script:AutopilotStopKinds = @('manual-test', 'autopilot-stop')
+
 function Get-OfficePendingNotifications {
     param([Parameter(Mandatory)][string]$OfficeRoot)
     $workDir = Join-Path $OfficeRoot 'work'
-    if (-not (Test-Path -LiteralPath $workDir)) { return }
-    foreach ($dir in Get-ChildItem -LiteralPath $workDir -Directory | Sort-Object Name) {
+    $workDirs = if (Test-Path -LiteralPath $workDir) { @(Get-ChildItem -LiteralPath $workDir -Directory | Sort-Object Name) } else { @() }
+    foreach ($dir in $workDirs) {
         if (-not (Test-Path -LiteralPath (Join-Path $dir.FullName 'status.json'))) { continue }
         $s = Get-OfficeWorkItem -OfficeRoot $OfficeRoot -Id $dir.Name
         $ledger = Get-NotificationLedger $OfficeRoot $s.id
         $reference = "$($s.project)#$($s.iid)"
-        $note = $null
+        $notes = [Collections.Generic.List[hashtable]]::new()
         if ($null -ne $s.pendingDecision) {
             $n = [int]$s.pendingDecision
             $d = Get-Content -Raw -Encoding utf8 -LiteralPath (Join-Path $dir.FullName 'decisions' "$n.json") |
                 ConvertFrom-Json -AsHashtable -DateKind String
-            $note = @{ Key = "decision-$n"; Gate = $d.gate; Summary = ConvertTo-NotificationSummary $d.question; DecisionId = $n }
+            $gate = if ($d.kind -cin $script:AutopilotStopKinds) { "Autopilot stop · $($d.gate)" } else { $d.gate }
+            $notes.Add(@{ Key = "decision-$n"; Gate = $gate; Summary = ConvertTo-NotificationSummary $d.question; DecisionId = $n; Kind = 'decision' })
         }
         elseif ($s.state -ceq 'BLOCKED') {
             $entered = @($s.history | Where-Object { $_.to -ceq 'BLOCKED' } | Select-Object -Last 1)
             $key = if ($entered.Count) { "blocked-$($entered[0].at)" } else { 'blocked' }
-            $note = @{ Key = $key; Gate = 'Clarify'; Summary = $script:ClarifySummary; DecisionId = $null }
+            $notes.Add(@{ Key = $key; Gate = 'Clarify'; Summary = $script:ClarifySummary; DecisionId = $null; Kind = 'decision' })
         }
-        if (-not $note -or $ledger.ContainsKey($note.Key)) { continue }
-        [pscustomobject]@{
-            Id = $s.id; Reference = $reference; Gate = $note.Gate; Summary = $note.Summary
-            Key = $note.Key; DecisionId = $note.DecisionId
+        # An MR autopilot opened (T31): a notice, not a question. Only the MR number goes on the card.
+        $auto = Join-Path $dir.FullName 'auto-deliver.json'
+        if (Test-Path -LiteralPath $auto) {
+            $mrIid = $null
+            try { $mrIid = (Get-Content -Raw -Encoding utf8 -LiteralPath $auto | ConvertFrom-Json -AsHashtable)['mrIid'] } catch { }
+            if ($mrIid -as [int]) {
+                $notes.Add(@{ Key = "mr-opened-$([int]$mrIid)"; Gate = 'MR opened'; Summary = "Autopilot opened MR !$([int]$mrIid)."; DecisionId = $null; Kind = 'notice' })
+            }
+        }
+        foreach ($note in $notes) {
+            if ($ledger.ContainsKey($note.Key)) { continue }
+            [pscustomobject]@{
+                Id = $s.id; Reference = $reference; Gate = $note.Gate; Summary = $note.Summary
+                Key = $note.Key; DecisionId = $note.DecisionId; Kind = $note.Kind
+            }
+        }
+    }
+    # Jira issues autopilot did not open a GitLab issue for (office/jira/<KEY>/stop.json, unresolved).
+    $jiraDir = Join-Path $OfficeRoot 'jira'
+    if (Test-Path -LiteralPath $jiraDir) {
+        foreach ($dir in Get-ChildItem -LiteralPath $jiraDir -Directory | Sort-Object Name) {
+            if ($dir.Name -cnotmatch '^[A-Z][A-Z0-9]+-\d+$') { continue }
+            $stopPath = Join-Path $dir.FullName 'stop.json'
+            if (-not (Test-Path -LiteralPath $stopPath)) { continue }
+            try { $stop = Get-Content -Raw -Encoding utf8 -LiteralPath $stopPath | ConvertFrom-Json -AsHashtable -DateKind String } catch { continue }
+            if ($stop['resolution']) { continue }
+            $id = "jira:$($dir.Name)"
+            $key = "jira-stop-$([int]$stop['attempt'])"
+            if ((Get-NotificationLedger $OfficeRoot $id).ContainsKey($key)) { continue }
+            $failed = @($stop['failed'] | Where-Object { $_ }) -join ', '
+            [pscustomobject]@{
+                Id = $id; Reference = $dir.Name; Gate = 'Autopilot stop'; Key = $key; DecisionId = $null; Kind = 'decision'
+                Summary = ConvertTo-NotificationSummary "Autopilot did not open a GitLab issue: $failed."
+            }
         }
     }
 }
-
 # Records that a notification was sent or failed (so it is not sent again) and adds a thread entry.
 function Add-OfficeNotificationRecord {
     param(
@@ -1292,7 +1778,9 @@ function Add-OfficeNotificationRecord {
 
     $body = if ($Result -ceq 'sent') { "Teams notification sent ($Gate, $Key)." }
     else { "Teams notification failed ($Gate, $Key); the decision flow continues. $(($ErrorMessage -replace '\s+', ' ').Trim())" }
-    Add-OfficeThreadEntry -OfficeRoot $OfficeRoot -Id $Id -From 'office-manager' -To 'user' -Kind 'notify' -Body $body -Now $Now
+    if ($Id -cnotmatch '^jira:') {
+        Add-OfficeThreadEntry -OfficeRoot $OfficeRoot -Id $Id -From 'office-manager' -To 'user' -Kind 'notify' -Body $body -Now $Now
+    }
 }
 
 # --- Planning and G1 (SPEC §3.3, §3.4, §3.6, §3.10) -----------------------------------------------
@@ -1300,9 +1788,38 @@ function Add-OfficeNotificationRecord {
 # plan.md is Huddle's own format (written by the Builder agent, checked here); analysis-comment.md
 # follows the gitlab-issue skill and is not checked section by section, so its rules live in one place.
 $script:PlanSections = @('概要', '分析', '選定做法與理由', '考慮過但沒採用', '任務清單', '預計修改的檔案', '驗證與回退')
+# Required in plan.md only while `reviewBaselinePath` is configured (SPEC §3.13).
+$script:ReviewBaselineSection = '審查基準'
 
-# States that hold the single build slot (maxActiveBuilds): BUILDING up to READY.
+# States that hold a build slot: BUILDING up to READY. Slots are counted per lane (SPEC §3.3):
+# assigned work against maxActiveBuilds, my personal projects against maxActivePersonalBuilds.
 $script:BuildStates = @('BUILDING', 'TESTING', 'SEC_REVIEW', 'REVIEW', 'READY')
+
+# Lane of a project: 'personal' when its path matches an entry of the config's `personalProjects`
+# (-like wildcards), otherwise 'work'. A config without that key has the work lane only.
+function Get-OfficeProjectLane {
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][string]$ProjectPath
+    )
+    $list = if ($Config.ContainsKey('personalProjects')) { @($Config['personalProjects']) } else { @() }
+    foreach ($pattern in $list) {
+        if ($pattern -and $ProjectPath -like $pattern) { return 'personal' }
+    }
+    'work'
+}
+
+# Build slots of a lane, as { Limit, Key } (Key is the config key the limit comes from, for messages).
+# maxActivePersonalBuilds is optional and defaults to 1.
+function Get-OfficeLaneLimit {
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][ValidateSet('work', 'personal')][string]$Lane
+    )
+    if ($Lane -ceq 'work') { return [pscustomobject]@{ Limit = [int]$Config.maxActiveBuilds; Key = 'maxActiveBuilds' } }
+    $limit = if ($Config.ContainsKey('maxActivePersonalBuilds')) { [int]$Config['maxActivePersonalBuilds'] } else { 1 }
+    [pscustomobject]@{ Limit = $limit; Key = 'maxActivePersonalBuilds' }
+}
 
 # Returns the required '## ' sections that plan.md lacks (empty when complete).
 function Test-OfficePlan {
@@ -1311,18 +1828,25 @@ function Test-OfficePlan {
 }
 
 # Ids of work items that hold a build slot: in BUILDING..READY, or PARKED / BLOCKED from one of those
-# (a paused build still owns its worktree, so it still counts).
+# (a paused build still owns its worktree, so it still counts). An abandoned build
+# (Stop-OfficeWorkItem) has no worktree any more and holds no slot. With -Config and -Lane, only the
+# builds of that lane.
 function Get-OfficeActiveBuilds {
     param(
         [Parameter(Mandatory)][string]$OfficeRoot,
-        [string]$ExceptId
+        [string]$ExceptId,
+        [hashtable]$Config,
+        [ValidateSet('work', 'personal')][string]$Lane
     )
+    if ($Lane -and -not $Config) { throw 'Get-OfficeActiveBuilds: -Lane needs -Config.' }
     $workDir = Join-Path $OfficeRoot 'work'
     if (-not (Test-Path -LiteralPath $workDir)) { return }
     foreach ($dir in Get-ChildItem -LiteralPath $workDir -Directory | Sort-Object Name) {
         if ($dir.Name -ceq $ExceptId) { continue }
         if (-not (Test-Path -LiteralPath (Join-Path $dir.FullName 'status.json'))) { continue }
         $s = Get-OfficeWorkItem -OfficeRoot $OfficeRoot -Id $dir.Name
+        if ($s['abandonedAt']) { continue }
+        if ($Lane -and (Get-OfficeProjectLane -Config $Config -ProjectPath $s.project) -cne $Lane) { continue }
         $state = if ($s.state -cin $script:HoldStates) { $s.resumeTo } else { $s.state }
         if ($state -cin $script:BuildStates) { $s.id }
     }
@@ -1430,6 +1954,7 @@ function Save-OfficeProjectProfile {
         $projects[$r.Index].commands = $r.Entry.commands
     }
     $config.projects = $projects
+    $config.Remove('personalProjects')   # read from work-items.json, never written to office.json
     $tmp = "$ConfigPath.tmp"
     [IO.File]::WriteAllText($tmp, (($config | ConvertTo-Json -Depth 6) + "`n"), $script:Utf8NoBom)
     try { $null = Get-OfficeConfig -Path $tmp }
@@ -1445,7 +1970,11 @@ function Save-OfficeProjectProfile {
 # worktree, so a command must work from that folder. -Test / -Build set a command (one line);
 # -ClearTest / -ClearBuild set it back to null; a command that is not named stays as it is.
 # The new file is checked with Get-OfficeConfig before it replaces the old one.
-# Returns { Project, Before = { build, test }, After = { build, test } }.
+# -TestFast / -ClearTestFast set commands.testFast (SPEC §3.12); -TestPartsFile <json> sets
+# commands.test to a part list read from that file (checked by ConvertTo-OfficeTestParts).
+# -TestIgnore <patterns> / -ClearTestIgnore set commands.testIgnore, the paths whose change needs no
+# test run (SPEC §3.12).
+# Returns { Project, Before = { build, test, testFast, preview, testIgnore }, After = { ... } }.
 function Set-OfficeProjectCommands {
     param(
         [Parameter(Mandatory)][string]$ConfigPath,
@@ -1453,15 +1982,42 @@ function Set-OfficeProjectCommands {
         [Parameter(Mandatory)][string]$Project,
         [string]$Test,
         [string]$Build,
+        [string]$TestFast,
+        [string]$TestPartsFile,
+        [string]$PreviewFile,
+        [switch]$ClearPreview,
         [switch]$ClearTest,
-        [switch]$ClearBuild
+        [switch]$ClearBuild,
+        [switch]$ClearTestFast,
+        # Path patterns for commands.testIgnore; one value may hold several, separated by commas.
+        [string[]]$TestIgnore,
+        [switch]$ClearTestIgnore
     )
-    if ($Test -and $ClearTest) { throw 'Give -Test or -ClearTest, not both.' }
+    $ignore = @(@($TestIgnore) | ForEach-Object { "$_" -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($ignore.Count -and $ClearTestIgnore) { throw 'Give -TestIgnore or -ClearTestIgnore, not both.' }
+    if ($ignore.Count) { $ignore = @(ConvertTo-OfficeTestIgnore $ignore) }
+    if (@(@($Test, $TestPartsFile, $ClearTest) | Where-Object { $_ }).Count -gt 1) { throw 'Give only one of -Test, -TestPartsFile or -ClearTest, not both.' }
     if ($Build -and $ClearBuild) { throw 'Give -Build or -ClearBuild, not both.' }
-    if (-not ($Test -or $Build -or $ClearTest -or $ClearBuild)) { throw 'Nothing to change: give -Test, -Build, -ClearTest or -ClearBuild.' }
-    foreach ($cmd in $Test, $Build) {
+    if ($TestFast -and $ClearTestFast) { throw 'Give -TestFast or -ClearTestFast, not both.' }
+    if ($PreviewFile -and $ClearPreview) { throw 'Give -PreviewFile or -ClearPreview, not both.' }
+    if (-not ($Test -or $Build -or $TestFast -or $TestPartsFile -or $PreviewFile -or $ClearTest -or $ClearBuild -or $ClearTestFast -or $ClearPreview -or $ignore.Count -or $ClearTestIgnore)) {
+        throw 'Nothing to change: give -Test, -TestPartsFile, -Build, -TestFast, -TestIgnore, -ClearTest, -ClearBuild, -ClearTestFast or -ClearTestIgnore.'
+    }
+    foreach ($cmd in $Test, $Build, $TestFast) {
         if ($cmd -match '[\r\n]') { throw 'A command must be a single line.' }
         if ($cmd -and -not $cmd.Trim()) { throw 'A command must not be blank.' }
+    }
+    $parts = $null
+    if ($TestPartsFile) {
+        if (-not (Test-Path -LiteralPath $TestPartsFile -PathType Leaf)) { throw "Test parts file '$TestPartsFile' does not exist." }
+        $raw = Get-Content -Raw -Encoding utf8 -LiteralPath $TestPartsFile | ConvertFrom-Json -AsHashtable -NoEnumerate
+        if ($raw -isnot [array]) { throw 'The test parts file must hold a JSON array of parts.' }
+        $parts = @(ConvertTo-OfficeTestParts $raw | ForEach-Object {
+                $o = [ordered]@{ name = $_.name; run = $_.run }
+                if (@($_.paths).Count) { $o.paths = @($_.paths) }
+                if ($_.junit) { $o.junit = $_.junit }
+                $o
+            })
     }
 
     $config = Get-OfficeConfig -Path $ConfigPath
@@ -1471,15 +2027,33 @@ function Set-OfficeProjectCommands {
     if ($index -lt 0) { throw "Project '$Project' is not registered in '$ConfigPath' (match must be exact). Project settings of a new project are approved at G1." }
 
     $old = $projects[$index].commands
-    $before = [ordered]@{ build = $(if ($old) { $old['build'] }); test = $(if ($old) { $old['test'] }) }
-    $after = [ordered]@{ build = $before.build; test = $before.test }
-    if ($Test) { $after.test = $Test.Trim() } elseif ($ClearTest) { $after.test = $null }
+    $before = [ordered]@{
+        build    = $(if ($old) { $old['build'] })
+        test     = $(if ($old) { $old['test'] })
+        testFast = $(if ($old -and $old.Contains('testFast')) { $old['testFast'] })
+        preview  = $(if ($old -and $old.Contains('preview')) { $old['preview'] })
+        testIgnore = @(if ($old -and $old.Contains('testIgnore')) { ConvertTo-OfficeTestIgnore $old['testIgnore'] })
+    }
+    $after = [ordered]@{ build = $before.build; test = $before.test; testFast = $before.testFast; preview = $before.preview; testIgnore = $before.testIgnore }
+    if ($ignore.Count) { $after.testIgnore = $ignore } elseif ($ClearTestIgnore) { $after.testIgnore = @() }
+    if ($PreviewFile) {
+        if (-not (Test-Path -LiteralPath $PreviewFile -PathType Leaf)) { throw "Preview file '$PreviewFile' does not exist." }
+        $after.preview = ConvertTo-OfficePreview (Get-Content -Raw -Encoding utf8 -LiteralPath $PreviewFile | ConvertFrom-Json -AsHashtable)
+    }
+    elseif ($ClearPreview) { $after.preview = $null }
+    if ($Test) { $after.test = $Test.Trim() } elseif ($parts) { $after.test = $parts } elseif ($ClearTest) { $after.test = $null }
     if ($Build) { $after.build = $Build.Trim() } elseif ($ClearBuild) { $after.build = $null }
+    if ($TestFast) { $after.testFast = $TestFast.Trim() } elseif ($ClearTestFast) { $after.testFast = $null }
 
-    $projects[$index].commands = [ordered]@{ build = $after.build; test = $after.test }
+    $cmds = [ordered]@{ build = $after.build; test = $after.test }
+    if ($null -ne $after.testFast) { $cmds.testFast = $after.testFast }
+    if ($null -ne $after.preview) { $cmds.preview = $after.preview }
+    if (@($after.testIgnore).Count) { $cmds.testIgnore = @($after.testIgnore) }
+    $projects[$index].commands = $cmds
     $config.projects = $projects
+    $config.Remove('personalProjects')   # read from work-items.json, never written to office.json
     $tmp = "$ConfigPath.tmp"
-    [IO.File]::WriteAllText($tmp, (($config | ConvertTo-Json -Depth 6) + "`n"), $script:Utf8NoBom)
+    [IO.File]::WriteAllText($tmp, (($config | ConvertTo-Json -Depth 10) + "`n"), $script:Utf8NoBom)
     try { $null = Get-OfficeConfig -Path $tmp }
     catch { Remove-Item -LiteralPath $tmp -Force; throw }
     Move-Item -LiteralPath $tmp -Destination $ConfigPath -Force
@@ -1497,6 +2071,7 @@ function Request-OfficeG1 {
         [datetime]$Now = (Get-Date)
     )
     $item = Get-OfficeWorkItem -OfficeRoot $OfficeRoot -Id $Id
+    Assert-OfficeNotAbandoned $item
     if ($item.state -cne 'PLANNED') { throw "G1 is only raised for PLANNED work items ('$Id' is $($item.state))." }
     if ($null -ne $item.pendingDecision) {
         return [pscustomobject]@{ Result = 'pending'; DecisionId = [int]$item.pendingDecision; ActiveBuilds = [string[]]@() }
@@ -1506,10 +2081,13 @@ function Request-OfficeG1 {
     $missing = @(Test-OfficePlan -Path (Join-Path $dir 'plan.md'))
     if ($missing.Count) { throw "plan.md of '$Id' is missing sections: $($missing -join ', ')." }
 
-    $active = @(Get-OfficeActiveBuilds -OfficeRoot $OfficeRoot -ExceptId $Id)
-    if ($active.Count -ge [int]$Config.maxActiveBuilds) {
+    $lane = Get-OfficeProjectLane -Config $Config -ProjectPath $item.project
+    $slots = Get-OfficeLaneLimit -Config $Config -Lane $lane
+    $active = @(Get-OfficeActiveBuilds -OfficeRoot $OfficeRoot -ExceptId $Id -Config $Config -Lane $lane)
+    if ($active.Count -ge $slots.Limit) {
+        $slotName = if ($lane -ceq 'personal') { 'personal build slot' } else { 'build slot' }
         Add-OfficeThreadEntry -OfficeRoot $OfficeRoot -Id $Id -From 'office-manager' -To 'user' -Kind 'queued' `
-            -Body "Plan is ready, but the build slot is taken ($($active -join ', '); maxActiveBuilds $($Config.maxActiveBuilds)). G1 is asked when /huddle-take is run again after that build is done." -Now $Now
+            -Body "Plan is ready, but the $slotName is taken ($($active -join ', '); $($slots.Key) $($slots.Limit)). G1 is asked when /huddle-take is run again after that build is done." -Now $Now
         return [pscustomobject]@{ Result = 'queued'; DecisionId = $null; ActiveBuilds = [string[]]$active }
     }
 
@@ -1547,6 +2125,7 @@ function Complete-OfficePlan {
         [datetime]$Now = (Get-Date)
     )
     $item = Get-OfficeWorkItem -OfficeRoot $OfficeRoot -Id $Id
+    Assert-OfficeNotAbandoned $item
     $ok = ($item.state -ceq 'BRIEFED') -or
           ($item.state -ceq 'PLANNED' -and $null -eq $item.pendingDecision) -or
           ($item.state -ceq 'BLOCKED' -and $item['blockedBy'] -ceq 'builder' -and $item.resumeTo -cin 'BRIEFED', 'PLANNED')
@@ -1555,6 +2134,8 @@ function Complete-OfficePlan {
     $o = Get-AgentOutcome -Text $ReplyText -OfficeRoot $OfficeRoot -Id $Id -Agent 'builder' -Now $Now
     $dir = Get-WorkItemDir $OfficeRoot $Id
     $missing = @(Test-OfficePlan -Path (Join-Path $dir 'plan.md'))
+    # SPEC §3.13: with a review baseline configured, the plan has to say how it meets each rule.
+    if ($Config.ContainsKey('reviewBaselinePath')) { $missing += @(Get-MissingSections (Join-Path $dir 'plan.md') @($script:ReviewBaselineSection)) }
     $prof = Read-OfficeProjectProfile -Config $Config -ProjectPath $item.project -Path (Join-Path $dir 'project-profile.json')
 
     $result = 'blocked'
@@ -1625,9 +2206,12 @@ function Invoke-OfficeG1Ruling {
             throw "The plan of '$Id' was flagged for review after this G1 was raised (the issue changed). Choose option 2 to have the Builder revise it."
         }
         $config = Get-OfficeConfig -Path $ConfigPath
-        $active = @(Get-OfficeActiveBuilds -OfficeRoot $OfficeRoot -ExceptId $Id)
-        if ($active.Count -ge [int]$config.maxActiveBuilds) {
-            throw "The build slot is taken ($($active -join ', ')); approving '$Id' would exceed maxActiveBuilds $($config.maxActiveBuilds)."
+        $lane = Get-OfficeProjectLane -Config $config -ProjectPath $item.project
+        $slots = Get-OfficeLaneLimit -Config $config -Lane $lane
+        $active = @(Get-OfficeActiveBuilds -OfficeRoot $OfficeRoot -ExceptId $Id -Config $config -Lane $lane)
+        if ($active.Count -ge $slots.Limit) {
+            $slotName = if ($lane -ceq 'personal') { 'personal build slot' } else { 'build slot' }
+            throw "The $slotName is taken ($($active -join ', ')); approving '$Id' would exceed $($slots.Key) $($slots.Limit)."
         }
         $prof = Read-OfficeProjectProfile -Config $config -ProjectPath $item.project -Path (Join-Path $dir 'project-profile.json')
         if ($prof.Needed -and $prof.Errors.Count) { throw "project-profile.json of '$Id' is not valid: $($prof.Errors -join '; ')." }
@@ -1718,6 +2302,184 @@ $script:LoopAgents = @{ BUILDING = 'builder'; TESTING = 'tester'; SEC_REVIEW = '
 $script:LoopNext = @{ tester = 'SEC_REVIEW'; security = 'REVIEW'; reviewer = 'READY' }
 $script:LoopReports = @{ tester = 'test-report.md'; security = 'security-report.md'; reviewer = 'review-report.md' }
 $script:TestReportSections = @('結果', '執行的指令', '失敗項目', '覆蓋率與缺口')
+
+# Where a work item came from (SPEC §3.14): source.jiraKey is set when autopilot opened its GitLab
+# issue for a Jira issue; delivery then checks that the issue still links that key.
+function Set-OfficeWorkItemSource {
+    param(
+        [Parameter(Mandatory)][string]$OfficeRoot,
+        [Parameter(Mandatory)][string]$Id,
+        [Parameter(Mandatory)][ValidatePattern('^[A-Z][A-Z0-9]+-\d+$')][string]$JiraKey,
+        [datetime]$Now = (Get-Date)
+    )
+    $null = Set-StatusField $OfficeRoot $Id 'source' ([ordered]@{ jiraKey = $JiraKey }) $Now
+}
+# Records a step autopilot took without asking me (SPEC §3.14) as a decision that is created and ruled
+# at once: option 1, with the checks that passed as its context. Nothing is left pending, so no card is
+# pushed; /huddle, the replay page and decisions/ show what went through and why.
+function Add-OfficeAutopilotDecision {
+    param(
+        [Parameter(Mandatory)][string]$OfficeRoot,
+        [Parameter(Mandatory)][string]$Id,
+        [Parameter(Mandatory)][ValidateSet('G1', 'G3')][string]$Gate,
+        [Parameter(Mandatory)][string]$Kind,
+        [Parameter(Mandatory)][string]$Question,
+        [Parameter(Mandatory)][object[]]$Checks,
+        [datetime]$Now = (Get-Date)
+    )
+    $context = "Every autopilot check passed:`n" + (@($Checks | ForEach-Object { "- $($_.name): $($_.detail)" }) -join "`n")
+    $n = New-OfficeDecision -OfficeRoot $OfficeRoot -Id $Id -Gate $Gate -Kind $Kind -Question $Question `
+        -Options @('Proceed (autopilot: every check passed)', 'Stop and ask me') -Context $context -Now $Now
+    $null = Resolve-OfficeDecision -OfficeRoot $OfficeRoot -Id $Id -DecisionId $n -Choice 1 -Note 'autopilot: every check passed' -Now $Now
+    $n
+}
+
+function Get-OfficeA1Line { $script:A1Line }
+
+# G2 `autopilot-stop` (SPEC §3.14, T32): a READY build that autopilot would not deliver. The question
+# names the reference and the failed check names only (it is what the Teams card shows); the details are
+# in the context.
+function Request-OfficeAutopilotStop {
+    param(
+        [Parameter(Mandatory)][string]$OfficeRoot,
+        [Parameter(Mandatory)][string]$Id,
+        [Parameter(Mandatory)][object[]]$Checks,
+        [datetime]$Now = (Get-Date)
+    )
+    $s = Get-OfficeWorkItem -OfficeRoot $OfficeRoot -Id $Id
+    if ($s.state -cne 'READY') { throw "An autopilot-stop G2 needs READY; '$Id' is $($s.state)." }
+    $failed = @($Checks | Where-Object { -not $_.ok })
+    if (-not $failed.Count) { throw "No failed check: autopilot has no reason to stop '$Id'." }
+    $ref = "$($s.project)#$($s.iid)"
+    New-OfficeDecision -OfficeRoot $OfficeRoot -Id $Id -Gate 'G2' -Kind 'autopilot-stop' `
+        -Question "G2: autopilot did not deliver ${ref}: $(@($failed.name) -join ', ')." `
+        -Options @(
+            'Deliver it myself with /huddle-deliver (each write asks me)',
+            'Not as it is: ask for a rework with scripts/rework.ps1',
+            'Park the work item'
+        ) `
+        -Context ("Failed checks:`n" + (@($failed | ForEach-Object { "- $($_.name): $($_.detail)" }) -join "`n")) -Now $Now
+}
+
+function Invoke-OfficeAutopilotStopRuling {
+    param(
+        [Parameter(Mandatory)][string]$OfficeRoot,
+        [Parameter(Mandatory)][string]$Id,
+        [Parameter(Mandatory)][int]$DecisionId,
+        [Parameter(Mandatory)][int]$Choice,
+        [string]$Note,
+        [datetime]$Now = (Get-Date)
+    )
+    $s = Get-OfficeWorkItem -OfficeRoot $OfficeRoot -Id $Id
+    $d = Get-Content -Raw -Encoding utf8 -LiteralPath (Join-Path (Get-WorkItemDir $OfficeRoot $Id) 'decisions' "$DecisionId.json") | ConvertFrom-Json -AsHashtable -DateKind String
+    if ($d.kind -cne 'autopilot-stop') { throw "Decision #$DecisionId of '$Id' is not an autopilot-stop G2 (kind '$($d.kind)')." }
+    if ($s.state -cne 'READY') { throw "'$Id' is $($s.state); an autopilot-stop ruling needs READY." }
+    $option = Resolve-OfficeDecision -OfficeRoot $OfficeRoot -Id $Id -DecisionId $DecisionId -Choice $Choice -Note $Note -Now $Now
+    if ($Choice -eq 3) { $null = Set-OfficeWorkItemState -OfficeRoot $OfficeRoot -Id $Id -State 'PARKED' -Now $Now }
+    else {
+        # Either way autopilot leaves this build alone: I deliver it myself, or a rework makes a new head.
+        $null = Set-StatusField $OfficeRoot $Id 'autopilotHold' ([ordered]@{ decision = $DecisionId; head = $s['build']['head']; note = $Note; at = (Format-Timestamp $Now) }) $Now
+    }
+    [pscustomobject]@{ Option = $option; State = (Get-OfficeWorkItem -OfficeRoot $OfficeRoot -Id $Id).state }
+}
+
+# --- Manual test (SPEC §3.14, T28) ------------------------------------------------------------------
+# The Tester's report says whether the change needs me to try it by hand: a `## 手動測試` section with
+# `manualTest: required | none`, `manualTestReason: …` and, when required, the steps. Anything else
+# (no section, no line, another value) counts as required, so autopilot never delivers on a guess.
+
+function Read-OfficeManualTest([string]$Report) {
+    $lines = @($Report -split '\r?\n')
+    $in = $false
+    $body = [Collections.Generic.List[string]]::new()
+    foreach ($line in $lines) {
+        if ($line -match '^##\s+(.+?)\s*$') { $in = ($Matches[1] -ceq '手動測試'); continue }
+        if ($in) { $body.Add($line) }
+    }
+    $value = $null; $reason = $null
+    $steps = [Collections.Generic.List[string]]::new()
+    foreach ($line in $body) {
+        if ($null -eq $value -and $line -match '^\s*manualTest:\s*(\S.*?)\s*$') { $value = $Matches[1]; continue }
+        if ($null -eq $reason -and $line -match '^\s*manualTestReason:\s*(\S.*?)\s*$') { $reason = $Matches[1]; continue }
+        $steps.Add($line)
+    }
+    $stepText = ($steps -join "`n").Trim()
+    if ($value -cin 'required', 'none') { return [pscustomobject]@{ value = $value; reason = $reason; steps = $stepText } }
+    $why = if (-not $body.Count) { 'the Tester report has no ## 手動測試 section' }
+           elseif ($null -eq $value) { 'the Tester report has no manualTest line' }
+           else { "the Tester report says manualTest: $value (expected required or none)" }
+    [pscustomobject]@{ value = 'required'; reason = $(if ($reason) { "$reason ($why)" } else { $why }); steps = $stepText }
+}
+
+# Records the Tester's manualTest for the tested head in status.json and keeps manual-test.md in step:
+# written when required, removed when not (a stale file from an earlier round would mislead me).
+function Set-OfficeManualTest([string]$OfficeRoot, [string]$Id, [string]$Report, [string]$Head, [datetime]$Now) {
+    $m = Read-OfficeManualTest $Report
+    $s = Get-OfficeWorkItem -OfficeRoot $OfficeRoot -Id $Id
+    $record = [ordered]@{ value = $m.value; reason = $m.reason; head = $Head; at = (Format-Timestamp $Now); verified = $null }
+    $null = Set-StatusField $OfficeRoot $Id 'manualTest' $record $Now
+    $path = Join-Path (Get-WorkItemDir $OfficeRoot $Id) 'manual-test.md'
+    if ($m.value -ceq 'required') {
+        $steps = if ($m.steps) { $m.steps } else { '（Tester 沒有寫步驟。）' }
+        $text = "# 手動測試：$($s.project)#$($s.iid)`n`n- Commit：``$Head```n- 為什麼要手動測：$($m.reason)`n`n## 步驟`n`n$steps`n"
+        [IO.File]::WriteAllText($path, $text, $script:Utf8NoBom)
+    }
+    elseif (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path }
+    $m
+}
+
+# G2 `manual-test` (SPEC §3.14): a READY build whose Tester asked for a manual test. Raised by autopilot
+# instead of delivering. The question names the reference only: it is what the Teams card shows.
+function Request-OfficeManualTestG2 {
+    param(
+        [Parameter(Mandatory)][string]$OfficeRoot,
+        [Parameter(Mandatory)][string]$Id,
+        [datetime]$Now = (Get-Date)
+    )
+    $s = Get-OfficeWorkItem -OfficeRoot $OfficeRoot -Id $Id
+    if ($s.state -cne 'READY') { throw "A manual-test G2 needs READY; '$Id' is $($s.state)." }
+    $m = $s['manualTest']
+    if (-not $m -or $m['value'] -cne 'required') { throw "'$Id' has no manual test to ask about (manualTest is $(if ($m) { $m['value'] } else { 'not recorded' }))." }
+    if (-not $s['build'] -or $m['head'] -cne $s['build']['head']) { throw "The manualTest record of '$Id' is for $($m['head']), not the READY build." }
+    $ref = "$($s.project)#$($s.iid)"
+    New-OfficeDecision -OfficeRoot $OfficeRoot -Id $Id -Gate 'G2' -Kind 'manual-test' `
+        -Question "G2: $ref is READY but needs a manual test before delivery. Did it pass?" `
+        -Options @(
+            'Passed: deliver it',
+            'Not passed: do not deliver (ask for a rework with scripts/rework.ps1)',
+            'Park the work item'
+        ) `
+        -Context "Why and the steps: office/work/$Id/manual-test.md. Commit $($m['head'])." -Now $Now
+}
+
+function Invoke-OfficeManualTestRuling {
+    param(
+        [Parameter(Mandatory)][string]$OfficeRoot,
+        [Parameter(Mandatory)][string]$Id,
+        [Parameter(Mandatory)][int]$DecisionId,
+        [Parameter(Mandatory)][int]$Choice,
+        [string]$Note,
+        [datetime]$Now = (Get-Date)
+    )
+    $s = Get-OfficeWorkItem -OfficeRoot $OfficeRoot -Id $Id
+    $d = Get-Content -Raw -Encoding utf8 -LiteralPath (Join-Path (Get-WorkItemDir $OfficeRoot $Id) 'decisions' "$DecisionId.json") | ConvertFrom-Json -AsHashtable -DateKind String
+    if ($d.kind -cne 'manual-test') { throw "Decision #$DecisionId of '$Id' is not a manual-test G2 (kind '$($d.kind)')." }
+    if ($s.state -cne 'READY') { throw "'$Id' is $($s.state); a manual-test ruling needs READY." }
+    $option = Resolve-OfficeDecision -OfficeRoot $OfficeRoot -Id $Id -DecisionId $DecisionId -Choice $Choice -Note $Note -Now $Now
+    $head = $s['build']['head']
+    switch ($Choice) {
+        1 {
+            $m = $s['manualTest']
+            $m['verified'] = [ordered]@{ decision = $DecisionId; head = $head; note = $Note; at = (Format-Timestamp $Now) }
+            $null = Set-StatusField $OfficeRoot $Id 'manualTest' $m $Now
+        }
+        2 {
+            $null = Set-StatusField $OfficeRoot $Id 'autopilotHold' ([ordered]@{ decision = $DecisionId; head = $head; note = $Note; at = (Format-Timestamp $Now) }) $Now
+        }
+        3 { $null = Set-OfficeWorkItemState -OfficeRoot $OfficeRoot -Id $Id -State 'PARKED' -Now $Now }
+    }
+    [pscustomobject]@{ Option = $option; State = (Get-OfficeWorkItem -OfficeRoot $OfficeRoot -Id $Id).state }
+}
 $script:SecurityReportSections = @('範圍', 'Findings')
 $script:ReviewReportSections = @('範圍', '審查意見')
 $script:Severities = @('critical', 'high', 'medium', 'low')
@@ -2011,6 +2773,8 @@ function Get-OfficeLoopInput {
         replyFile = $null; state = $s.state; round = [int]$s.round; maxAutoRounds = (Get-OfficeRoundLimit $s $Config)
         project = $s.project; iid = $s.iid; title = $s.title; webUrl = $s.webUrl; pendingDecision = $s.pendingDecision
     }
+    # SPEC §3.13: read first, so a configured but missing file stops the step before anything changes.
+    $baseline = Get-OfficeReviewBaseline -Config $Config
 
     if ($null -ne $s.pendingDecision) {
         $out.action = 'pending-decision'; $out.reason = "Decision #$($s.pendingDecision) is waiting."
@@ -2096,9 +2860,37 @@ function Get-OfficeLoopInput {
     $out.briefPath = Join-Path $workDir 'brief.md'
     $out.threadPath = Join-Path $workDir 'thread.md'
     $out.repoPath = $p.RepoPath
-    $out.worktree = [ordered]@{ path = $build.worktree; branch = $build.branch; baseCommit = $build.baseCommit; head = $build.head }
-    $out.commands = [ordered]@{ build = $p.Project.commands.build; test = $p.Project.commands.test }
+    # diffBase: where the item's own change starts (Get-OfficeDiffBase); equal to baseCommit until the
+    # branch merges newer commits of the base branch. baseline: whether that commit has a baseline run.
+    # $s was read before this call may have created the build record (first BUILDING round).
+    $s['build'] = $build
+    $diffBase = Get-OfficeBuildDiffBase -Item $s -Config $Config -Head $(if ($build.head) { $build.head } else { $null })
+    $out.baseBranch = $p.Project.baseBranch
+    $out.worktree = [ordered]@{ path = $build.worktree; branch = $build.branch; baseCommit = $build.baseCommit; diffBase = $diffBase; head = $build.head }
+    $out.baseline = [ordered]@{ base = $diffBase; recorded = [bool](Get-OfficeBaselineRecord -Config $Config -ProjectPath $s.project -Base $diffBase) }
+    $pc = $p.Project.commands
+    $out.commands = [ordered]@{
+        build    = $pc.build
+        test     = $pc.test
+        testFast = $(if ($pc -is [Collections.IDictionary] -and $pc.Contains('testFast')) { $pc['testFast'] })
+    }
+    # SPEC §3.12 (T23): the agents run the test command only through run-tests.ps1, which records each
+    # run and reuses it for the same HEAD; testRuns lists the records already there for the build's HEAD.
+    $runTests = Join-Path $script:RepoRoot 'scripts' 'run-tests.ps1'
+    $out.runTests = [ordered]@{
+        fast = "pwsh -NoProfile -File '$runTests' -Id '$Id' -Tier fast"
+        full = "pwsh -NoProfile -File '$runTests' -Id '$Id' -Tier full"
+    }
+    # The Builder runs this before each commit; Complete-OfficeImplement runs the same scan on the
+    # committed change and blocks on a finding.
+    $out.checks = [ordered]@{
+        hiddenChars = "pwsh -NoProfile -File '$(Join-Path $script:RepoRoot 'scripts' 'check-hidden-chars.ps1')' -Id '$Id'"
+    }
+    $out.testRuns = @(Get-OfficeTestRunRecords -WorkDir $workDir -Head $build.head)
     $out.waivers = @(if ($s['waivers']) { $s['waivers'] })
+    # SPEC §3.13: Security and the Reviewer cite the rules; the Builder follows plan.md, which already
+    # answers them, and the Tester does not use them.
+    $out.reviewBaseline = if ($agent -cin 'security', 'reviewer') { $baseline } else { $null }
     if ($agent -ceq 'builder') {
         $from = $s['returnedBy']
         $rework = $s['rework']
@@ -2128,12 +2920,81 @@ function Get-OfficeLoopInput {
             else { "Implement plan.md (round $($s.round))$(if ($out.feedback) { "; address $(Split-Path -Leaf $out.feedback.report)$(if ($out.feedback.ruling) { " as ruled at G2 #$($out.feedback.ruling.decision)" })" })." }
         }
         'tester' { "Test $($build.branch) at $($build.head)$(if ($out['dispute']) { '; the Builder objects to the last test report, re-check it' })." }
-        'security' { "Security review of $($build.baseCommit)..$($build.head)." }
-        'reviewer' { "Code review of $($build.baseCommit)..$($build.head)." }
+        'security' { "Security review of $($diffBase)..$($build.head)." }
+        'reviewer' { "Code review of $($diffBase)..$($build.head)." }
     }
     Add-OfficeThreadEntry -OfficeRoot $OfficeRoot -Id $Id -From 'office-manager' -To $agent -Kind 'assign' -Body $body `
         -Refs $(if ($agent -ceq 'builder') { 'plan.md' } else { Split-Path -Leaf $out.reportPath }) -Now $Now
     $out
+}
+
+# Why a character is reported by Get-OfficeHiddenCharacters, or $null when it may stay. Tab, CR and LF
+# are ordinary; a BOM is allowed only as the first character of a file; a zero-width (non-)joiner only
+# between two non-ASCII characters (emoji sequences, Persian, Indic scripts).
+function Get-OfficeHiddenCharName([string]$Line, [int]$Index, [int]$LineNo) {
+    $c = [int]$Line[$Index]
+    if ($c -in 0x09, 0x0A, 0x0D) { return $null }
+    if ($c -lt 0x20 -or ($c -ge 0x7F -and $c -le 0x9F)) { return 'control character' }
+    if (($c -ge 0x202A -and $c -le 0x202E) -or ($c -ge 0x2066 -and $c -le 0x2069) -or $c -in 0x200E, 0x200F, 0x061C) { return 'bidirectional control' }
+    if ($c -in 0x200B, 0x2060) { return 'zero-width character' }
+    if ($c -in 0x2028, 0x2029) { return 'line or paragraph separator' }
+    if ($c -eq 0xFEFF) { if ($LineNo -eq 1 -and $Index -eq 0) { return $null } else { return 'byte order mark inside the text' } }
+    if ($c -in 0x200C, 0x200D) {
+        $between = $Index -gt 0 -and $Index -lt $Line.Length - 1 -and [int]$Line[$Index - 1] -gt 0x7F -and [int]$Line[$Index + 1] -gt 0x7F
+        if ($between) { return $null } else { return 'zero-width joiner outside a non-ASCII sequence' }
+    }
+    $null
+}
+
+# Characters that a reviewer cannot see, on the lines a change adds (three review rounds found them by
+# eye: U+202E twice, a raw BOM once). With -Head: the committed change <Base>..<Head>. Without: <Base>
+# against the working tree, plus every untracked file, so the Builder can check before it commits.
+# Lines the change does not add are never reported; binary files are skipped. Returns one object per
+# character: File, Line, Column, Code ('U+202E'), Name.
+function Get-OfficeHiddenCharacters {
+    param(
+        [Parameter(Mandatory)][string]$Worktree,
+        [Parameter(Mandatory)][string]$Base,
+        [string]$Head
+    )
+    $found = [Collections.Generic.List[object]]::new()
+    $scan = {
+        param([string]$File, [string]$Text, [int]$LineNo)
+        for ($i = 0; $i -lt $Text.Length; $i++) {
+            $name = Get-OfficeHiddenCharName $Text $i $LineNo
+            if ($name) {
+                $found.Add([pscustomobject]@{ File = $File; Line = $LineNo; Column = $i + 1; Code = 'U+{0:X4}' -f [int]$Text[$i]; Name = $name })
+            }
+        }
+    }
+    $range = @(if ($Head) { "$Base..$Head" } else { $Base })
+    # git's output is decoded with the console encoding; the diff is UTF-8 whatever the caller set.
+    $before = [Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding = [Text.Encoding]::UTF8
+        $diff = Invoke-OfficeGit $Worktree (@('-c', 'core.quotepath=off', 'diff', '--no-color', '--no-ext-diff', '--no-renames', '-U0') + $range + @('--'))
+        $untracked = @(if (-not $Head) { Invoke-OfficeGit $Worktree @('-c', 'core.quotepath=off', 'ls-files', '--others', '--exclude-standard') | Where-Object { $_ } })
+    }
+    finally { [Console]::OutputEncoding = $before }
+
+    $file = $null; $lineNo = 0; $inHunk = $false
+    foreach ($l in $diff) {
+        if ($l.StartsWith('diff --git ')) { $file = $null; $inHunk = $false; continue }
+        if (-not $inHunk -and $l.StartsWith('+++ ')) { $file = if ($l -ceq '+++ /dev/null') { $null } else { $l.Substring(4) -replace '^b/', '' }; continue }
+        if ($l -cmatch '^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@') { $inHunk = $true; $lineNo = [int]$Matches[1]; continue }
+        if ($inHunk -and $file -and $l.StartsWith('+')) {
+            & $scan $file $l.Substring(1) $lineNo
+            $lineNo++
+        }
+    }
+    foreach ($u in $untracked) {
+        $text = [IO.File]::ReadAllText((Join-Path $Worktree $u), [Text.UTF8Encoding]::new($false))
+        if ($text.Contains([char]0)) { continue }   # binary
+        # ReadAllText drops a leading BOM, so line 1 column 1 is already the text.
+        $n = 0
+        foreach ($line in ($text -split "`n")) { $n++; & $scan $u $line $n }
+    }
+    $found.ToArray()
 }
 
 # Applies the Builder's implement reply (state BUILDING). My own clone (repoPath) must be exactly as it
@@ -2151,6 +3012,8 @@ function Complete-OfficeImplement {
         [Parameter(Mandatory)][string]$Id,
         [Parameter(Mandatory)][AllowEmptyString()][string]$ReplyText,
         [Parameter(Mandatory)][hashtable]$Config,
+        # Set only by Resume-OfficeImplementAcceptingClone: changes to my own clone are my own work.
+        [switch]$AcceptCloneChange,
         [datetime]$Now = (Get-Date)
     )
     $s = Get-OfficeWorkItem -OfficeRoot $OfficeRoot -Id $Id
@@ -2169,6 +3032,12 @@ function Complete-OfficeImplement {
     if ($o.Valid -and $o.Outcome -cin 'done', 'objection') {
         $p = Resolve-OfficeProject -Config $Config -ProjectPath $s.project
         $cmp = Compare-OfficeRepoSnapshot -Repo $p.RepoPath -Before $build.repoSnapshot -After (Get-OfficeRepoSnapshot $p.RepoPath)
+        if ($AcceptCloneChange) {
+            $cmp = [pscustomobject]@{
+                Problems = @()
+                Notes = @($cmp.Notes) + @($cmp.Problems | ForEach-Object { "Accepted at my request as my own work: $_" })
+            }
+        }
         $problems += $cmp.Problems
         $wt = $build.worktree
         if (-not (Test-Path -LiteralPath $wt -PathType Container)) { $problems += "worktree '$wt' is missing" }
@@ -2183,6 +3052,16 @@ function Complete-OfficeImplement {
                 if ($LASTEXITCODE -ne 0) { $problems += "HEAD $head does not contain the base commit $($build.baseCommit)" }
                 elseif ($head -ceq $build.baseCommit) { $problems += 'no commit on top of the base commit' }
                 elseif ($build.head -and $head -ceq $build.head) { $problems += "no new commit since the last tested build ($($build.head))" }
+                else {
+                    # Only the item's own change: what a merge of the base branch brought in is left out.
+                    $diffBase = Get-OfficeBuildDiffBase -Item $s -Config $Config -Head $head
+                    $hidden = @(Get-OfficeHiddenCharacters -Worktree $wt -Base $diffBase -Head $head)
+                    if ($hidden.Count) {
+                        $shown = @($hidden | Select-Object -First 5 | ForEach-Object { "$($_.File):$($_.Line) $($_.Code) ($($_.Name))" })
+                        $more = if ($hidden.Count -gt 5) { " and $($hidden.Count - 5) more" } else { '' }
+                        $problems += "the change adds characters nobody can see in a review; write them as escapes: $($shown -join '; ')$more"
+                    }
+                }
             }
             else {
                 $expected = if ($build.head) { $build.head } else { $build.baseCommit }
@@ -2209,6 +3088,16 @@ function Complete-OfficeImplement {
             foreach ($f in 'returnedBy', 'fixRuling', 'rework') { $null = Set-StatusField $OfficeRoot $Id $f $null $Now }
             Move-OfficeLoopState $OfficeRoot $Id 'TESTING' 'tester' $Now
             $result = 'done'
+            # SPEC §3.12 (T25): a baseline part whose command did not even run at the base means the test
+            # command is broken; the Tester could not test anything. Blocked in TESTING, so -Resume (after
+            # the command is fixed and the baseline re-run) goes straight to the Tester with this build.
+            $bl = Get-OfficeBaselineRecord -Config $Config -ProjectPath $s.project -Base $build.baseCommit
+            $notRun = @(if ($bl) { @($bl['parts']) | Where-Object { $_['status'] -ceq 'not-run' } | ForEach-Object { $_['name'] } })
+            if ($notRun.Count) {
+                $blockedWhy = "The test command does not run at the base commit (baseline part(s) not-run: $($notRun -join ', '); $($bl.recordPath)). Fix commands.test, re-run the baseline, then build-step.ps1 -Resume."
+                Set-OfficeLoopBlocked $OfficeRoot $Id 'tester' $blockedWhy $Now
+                $result = 'blocked'
+            }
         }
         else {
             $null = Set-StatusField $OfficeRoot $Id 'builderObjection' $o.Summary $Now
@@ -2225,7 +3114,7 @@ function Complete-OfficeImplement {
                 $result = 'disputed'
             }
         }
-        $reason = $o.Summary
+        $reason = if ($result -ceq 'blocked') { $blockedWhy } else { $o.Summary }
     }
     else {
         $reason = if (-not $o.Valid) { $o.Summary }
@@ -2239,6 +3128,34 @@ function Complete-OfficeImplement {
         Id = $Id; Result = $result; Reason = $reason; State = $after.state; Round = [int]$after.round; Valid = $o.Valid
         Head = $head; Problems = [string[]]$problems; Decision = $decision
     }
+}
+
+# Re-applies the Builder's saved implement reply after I confirm that the change to my own clone that
+# blocked it was mine (for example I switched branches while the Builder ran). Only for a work item
+# BLOCKED by the Builder that resumes to BUILDING, without a pending decision; the clone changes become
+# thread notes, and every other check of Complete-OfficeImplement (worktree branch, clean, new commits)
+# still applies, so a failing one blocks the item again. Run only when I ask.
+function Resume-OfficeImplementAcceptingClone {
+    param(
+        [Parameter(Mandatory)][string]$OfficeRoot,
+        [Parameter(Mandatory)][string]$Id,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$ReplyText,
+        [Parameter(Mandatory)][hashtable]$Config,
+        [datetime]$Now = (Get-Date)
+    )
+    $s = Get-OfficeWorkItem -OfficeRoot $OfficeRoot -Id $Id
+    if ($s.state -cne 'BLOCKED' -or $s['blockedBy'] -cne 'builder' -or $s.resumeTo -cne 'BUILDING') {
+        throw "A clone change can be accepted only for a work item BLOCKED by the Builder during BUILDING; '$Id' is $($s.state)$(if ($s['blockedBy']) { " (blocked by $($s['blockedBy']))" })."
+    }
+    if ($null -ne $s.pendingDecision) { throw "Decision #$($s.pendingDecision) of '$Id' is pending; rule on it first." }
+    if ("$($s['blockedReason'])" -notmatch 'my clone at repoPath') { throw "'$Id' was not blocked by a change to my clone: $($s['blockedReason'])" }
+
+    $null = Set-OfficeWorkItemState -OfficeRoot $OfficeRoot -Id $Id -State 'BUILDING' -Now $Now
+    $null = Set-StatusField $OfficeRoot $Id 'blockedBy' $null $Now
+    $null = Set-StatusField $OfficeRoot $Id 'blockedReason' $null $Now
+    Add-OfficeThreadEntry -OfficeRoot $OfficeRoot -Id $Id -From 'user' -To 'office-manager' -Kind 'state' `
+        -Body 'Resumed: BLOCKED -> BUILDING; the change to my clone was mine, re-applying the saved Builder reply.' -Now $Now
+    Complete-OfficeImplement -OfficeRoot $OfficeRoot -Id $Id -ReplyText $ReplyText -Config $Config -AcceptCloneChange -Now $Now
 }
 
 # Parses the items of one '## <Section>' of a report: '### <Prefix>-<n>：<title>' headings, each followed
@@ -2263,8 +3180,13 @@ function Read-OfficeReportItems([string]$Text, [string]$Section, [string]$Prefix
         $seen[$iid] = $true
         $field = @{}
         foreach ($name in $Fields) {
-            $fm = [regex]::Match($b.Groups['body'].Value, "(?m)^[ \t]*-[ \t]*$name[ \t]*[：:][ \t]*(?<v>\S[^\r\n]*)")
-            if ($fm.Success) { $field[$name] = ($fm.Groups['v'].Value -replace '[`*]', '').Trim() } else { $errors.Add("${iid}: missing '- ${name}：'") }
+            # The value is on the same line, or (when the line ends at the colon) on the following lines
+            # indented deeper than the field's own '-', e.g. a nested list; those lines are joined.
+            $fm = [regex]::Match($b.Groups['body'].Value, "(?m)^(?<ind>[ \t]*)-[ \t]*$name[ \t]*[：:][ \t]*(?<v>[^\r\n]*?)[ \t]*(?<more>(?:\r?\n\k<ind>[ \t]+\S[^\r\n]*)*)(?=\r?$)")
+            $value = if (-not $fm.Success) { '' }
+                     elseif ($fm.Groups['v'].Value) { $fm.Groups['v'].Value }
+                     else { (($fm.Groups['more'].Value -split '\r?\n' | ForEach-Object { $_.Trim() -replace '^-[ \t]*', '' } | Where-Object { $_ }) -join ' ') }
+            if ($value.Trim()) { $field[$name] = ($value -replace '[`*]', '').Trim() } else { $errors.Add("${iid}: missing '- ${name}：'") }
         }
         $items.Add([pscustomobject]@{ Id = $iid; Title = $b.Groups['title'].Value.Trim(); Fields = $field })
     }
@@ -2379,7 +3301,9 @@ function Complete-OfficeLoopReview {
     }
 
     $decision = $null
+    $manual = $null
     if ($o.Valid -and $o.Outcome -cin 'done', 'objection' -and -not $problems.Count) {
+        if ($Agent -ceq 'tester') { $manual = Set-OfficeManualTest $OfficeRoot $Id $report $build.head $Now }
         if ($o.Outcome -ceq 'done') {
             if ($Agent -ceq 'tester') {
                 foreach ($f in 'testerDisputes', 'builderObjection') { $null = Set-StatusField $OfficeRoot $Id $f $null $Now }
@@ -2410,7 +3334,7 @@ function Complete-OfficeLoopReview {
     [pscustomobject]@{
         Id = $Id; Agent = $Agent; Result = $result; Reason = $reason; State = $after.state; Round = [int]$after.round
         Valid = $o.Valid; ReportPath = $(if ($saved) { $path } else { $null }); Problems = [string[]]$problems
-        Findings = @($items); Decision = $decision
+        Findings = @($items); Decision = $decision; ManualTest = $manual
     }
 }
 
@@ -2541,6 +3465,97 @@ function Start-OfficeRework {
     [pscustomobject]@{ Id = $Id; Decision = $n; State = $after.state; Round = [int]$after.round; Note = $Note }
 }
 
+# A rework the Builder could not do (it returned blocked, e.g. the note asks for something outside its
+# rules) can be changed or withdrawn by me, but only while nothing has happened to the reviewed build:
+# the item is BLOCKED by the Builder during my rework, and the worktree is still clean at the head the
+# rework started from. Returns the status, or throws why the rework cannot be changed.
+function Assert-OfficeReworkChangeable([string]$OfficeRoot, [string]$Id) {
+    $s = Get-OfficeWorkItem -OfficeRoot $OfficeRoot -Id $Id
+    $rework = $s['rework']
+    if (-not $rework) { throw "'$Id' has no rework in progress; a new rework starts from READY." }
+    if ($s.state -cne 'BLOCKED' -or $s['blockedBy'] -cne 'builder' -or $s.resumeTo -cne 'BUILDING') {
+        throw "The rework of '$Id' can only be changed or withdrawn while the Builder has it BLOCKED; it is $($s.state)."
+    }
+    if ($null -ne $s.pendingDecision) { throw "Decision #$($s.pendingDecision) of '$Id' is pending; rule on it first." }
+    $build = $s['build']
+    $wt = if ($build) { $build.worktree }
+    if (-not $wt -or -not (Test-Path -LiteralPath $wt -PathType Container)) { throw "The worktree of '$Id' is missing." }
+    $head = @(Invoke-OfficeGit $wt @('rev-parse', 'HEAD'))[0]
+    if ($head -cne $rework.fromHead) { throw "The worktree of '$Id' moved since the rework started ($($rework.fromHead) -> $head); the rework cannot be changed." }
+    $dirty = @(Get-OfficeWorktreeChanges $wt)
+    if ($dirty.Count) { throw "The worktree of '$Id' has uncommitted changes: $(($dirty | Select-Object -First 5) -join '; ')." }
+    $s
+}
+
+# Replaces the note of a rework the Builder blocked on (rework.ps1 on a BLOCKED item): a new G2
+# decision of kind `rework` records the new note as my ruling, it becomes the Builder's feedback, and
+# the item resumes to BUILDING. Resuming from a hold is not a new round.
+function Update-OfficeRework {
+    param(
+        [Parameter(Mandatory)][string]$OfficeRoot,
+        [Parameter(Mandatory)][string]$Id,
+        [Parameter(Mandatory)][string]$Note,
+        [datetime]$Now = (Get-Date)
+    )
+    $Note = "$Note".Trim()
+    if (-not $Note) { throw 'A rework needs a note that says what the Builder has to address.' }
+    if ($Note -match '[\r\n]') { throw 'The rework note must be a single line.' }
+    $s = Assert-OfficeReworkChangeable $OfficeRoot $Id
+    $old = $s['rework']
+
+    $ref = "$($s.project)#$($s.iid)"
+    $n = New-OfficeDecision -OfficeRoot $OfficeRoot -Id $Id -Gate 'G2' -Kind 'rework' `
+        -Question "G2: change what the Builder addresses in the rework of ${ref}?" `
+        -Options @(
+            'Rework with the new note (replaces the note of the earlier rework decision; back to BUILDING)',
+            'Keep the earlier note'
+        ) `
+        -Context "Raised and ruled in one step at my request (rework.ps1 on a BLOCKED item). Replaces G2 #$($old.decision) ($($old.note)). Reviewed build: $($old.fromHead)." `
+        -Now $Now
+    $null = Resolve-OfficeDecision -OfficeRoot $OfficeRoot -Id $Id -DecisionId $n -Choice 1 -Note $Note -Now $Now
+
+    $null = Set-StatusField $OfficeRoot $Id 'rework' ([ordered]@{ decision = $n; note = $Note; fromHead = $old.fromHead }) $Now
+    foreach ($f in 'blockedBy', 'blockedReason') { $null = Set-StatusField $OfficeRoot $Id $f $null $Now }
+    $after = Set-OfficeWorkItemState -OfficeRoot $OfficeRoot -Id $Id -State 'BUILDING' -Now $Now
+    Add-OfficeThreadEntry -OfficeRoot $OfficeRoot -Id $Id -From 'office-manager' -To 'builder' -Kind 'state' `
+        -Body "BLOCKED -> BUILDING (round $($after.round); G2 #$n replaces the rework note of G2 #$($old.decision)): $Note" -Refs "decisions/$n.md" -Now $Now
+    [pscustomobject]@{ Id = $Id; Decision = $n; State = $after.state; Round = [int]$after.round; Note = $Note }
+}
+
+# Withdraws a rework the Builder blocked on (rework.ps1 -Withdraw): the reviewed build is unchanged, so
+# its reports still hold and the item goes back to READY with a G2 decision of kind `rework-withdrawn`.
+# The round of the rework stays counted.
+function Stop-OfficeRework {
+    param(
+        [Parameter(Mandatory)][string]$OfficeRoot,
+        [Parameter(Mandatory)][string]$Id,
+        [string]$Note,
+        [datetime]$Now = (Get-Date)
+    )
+    $Note = "$Note".Trim()
+    if ($Note -match '[\r\n]') { throw 'The note must be a single line.' }
+    $s = Assert-OfficeReworkChangeable $OfficeRoot $Id
+    $old = $s['rework']
+
+    $ref = "$($s.project)#$($s.iid)"
+    $n = New-OfficeDecision -OfficeRoot $OfficeRoot -Id $Id -Gate 'G2' -Kind 'rework-withdrawn' `
+        -Question "G2: withdraw the rework of $ref and return it to READY?" `
+        -Options @(
+            'Withdraw: back to READY with the reviewed build and its reports unchanged',
+            'Keep the rework'
+        ) `
+        -Context "Raised and ruled in one step at my request (rework.ps1 -Withdraw). Withdraws G2 #$($old.decision) ($($old.note)). Reviewed build: $($old.fromHead), unchanged." `
+        -Now $Now
+    $null = Resolve-OfficeDecision -OfficeRoot $OfficeRoot -Id $Id -DecisionId $n -Choice 1 -Note $Note -Now $Now
+
+    foreach ($f in 'rework', 'blockedBy', 'blockedReason') { $null = Set-StatusField $OfficeRoot $Id $f $null $Now }
+    $null = Set-OfficeWorkItemState -OfficeRoot $OfficeRoot -Id $Id -State 'BUILDING' -Now $Now
+    $after = Set-OfficeWorkItemState -OfficeRoot $OfficeRoot -Id $Id -State 'READY' -DecisionId $n -Now $Now
+    Add-OfficeThreadEntry -OfficeRoot $OfficeRoot -Id $Id -From 'office-manager' -To 'user' -Kind 'state' `
+        -Body "BLOCKED -> READY (G2 #$n withdraws the rework of G2 #$($old.decision); build $($old.fromHead) unchanged)$(if ($Note) { ": $Note" })" -Refs "decisions/$n.md" -Now $Now
+    [pscustomobject]@{ Id = $Id; Decision = $n; State = $after.state; Round = [int]$after.round; Note = $Note }
+}
+
 # --- Branch rename (SPEC §3.6) --------------------------------------------------------------------
 #
 # The worktree branch starts as huddle/<iid>-<slug>. A target repo may require its own branch names
@@ -2588,6 +3603,49 @@ function Rename-OfficeBranch {
     [pscustomobject]@{ Id = $Id; From = $old; Branch = $Branch; Worktree = $wt; State = $s.state }
 }
 
+# Abandons a work item that will not be built (for example its issue was closed another way):
+# records `abandonedAt` in status.json, so the item no longer holds a build slot (Get-OfficeActiveBuilds),
+# can no longer change state, and is no longer briefed, planned or given G1. Accepted: a PARKED item,
+# or one that was never built (NEW, BRIEFED, PLANNED, or BLOCKED from one of those). Never with a
+# pending decision, and only once its worktree is gone, so no build is left behind unseen. The state
+# itself stays as it was; abandonedAt is the marker. Removes nothing itself; local only.
+function Stop-OfficeWorkItem {
+    param(
+        [Parameter(Mandatory)][string]$OfficeRoot,
+        [Parameter(Mandatory)][string]$Id,
+        [string]$Note,
+        [datetime]$Now = (Get-Date)
+    )
+    $s = Get-OfficeWorkItem -OfficeRoot $OfficeRoot -Id $Id
+    if ($s['abandonedAt']) { throw "'$Id' was already abandoned at $($s['abandonedAt'])." }
+    if ($s.state -cne 'PARKED' -and -not (Test-OfficeNeverBuilt $s)) {
+        throw "Only a PARKED work item, or one never built (NEW, BRIEFED, PLANNED, or BLOCKED from one of those), can be abandoned; '$Id' is $($s.state)$(if ($s.resumeTo) { " (from $($s.resumeTo))" })."
+    }
+    if ($null -ne $s.pendingDecision) { throw "Decision #$($s.pendingDecision) of '$Id' is pending; rule on it first." }
+    $build = $s['build']
+    $wt = if ($build) { [string]$build.worktree } else { '' }
+    if ($wt -and (Test-Path -LiteralPath $wt)) { throw "worktree '$wt' still exists; remove it before abandoning '$Id'." }
+
+    $note = "$Note".Trim() -replace '\s+', ' '
+    $after = Set-StatusField $OfficeRoot $Id 'abandonedAt' (Format-Timestamp $Now) $Now
+    $while = if ($s.state -cin $script:HoldStates) { "$($s.state) (was $($s.resumeTo))" } else { $s.state }
+    $what = if ($s.state -ceq 'PARKED') { 'it no longer holds a build slot' } else { 'it will not be briefed, planned or built' }
+    Add-OfficeThreadEntry -OfficeRoot $OfficeRoot -Id $Id -From 'user' -To 'office-manager' -Kind 'note' `
+        -Body "Abandoned while $while; $what.$(if ($note) { " $note" })" -Now $Now
+    [pscustomobject]@{ Id = $Id; State = $after.state; ResumeTo = $after.resumeTo; AbandonedAt = $after['abandonedAt'] }
+}
+
+# Whether a work item never reached BUILDING: NEW, BRIEFED, PLANNED, or BLOCKED from one of those.
+# (PARKED from one of those is left out: a parked item is already out of the way.)
+function Test-OfficeNeverBuilt($Status) {
+    ($Status.state -cin $script:BriefStates) -or ($Status.state -ceq 'BLOCKED' -and $Status.resumeTo -cin $script:BriefStates)
+}
+
+# Refuses to brief, plan or raise G1 for an abandoned work item (Stop-OfficeWorkItem).
+function Assert-OfficeNotAbandoned($Status) {
+    if ($Status['abandonedAt']) { throw "'$($Status.id)' was abandoned at $($Status['abandonedAt']); it is not briefed, planned or built any more." }
+}
+
 # --- Delivery (T15, SPEC §3.3 READY -[G3]-> DELIVERED, §3.10) -------------------------------------
 #
 # The Builder writes the MR draft (gitlab-mr template) and returns it between the draft markers; these
@@ -2596,7 +3654,7 @@ function Rename-OfficeBranch {
 # pushes or writes to GitLab. The MR is opened with my account (gitlab-mr G3) and its description
 # starts with the A1 line. Labels must already exist (L1, L2): Huddle never creates one.
 
-$script:A1Line = '> 🤖 本內容由 AI 撰寫，經開發者確認'
+$script:A1Line = '> 🤖 AI 起草，開發者已確認'
 
 # Saved by Get-OfficeDeliveryInput so the draft is checked against the labels GitLab had at that time.
 function Get-DeliveryContextPath([string]$OfficeRoot, [string]$Id) { Join-Path (Get-WorkItemDir $OfficeRoot $Id) 'delivery.json' }
@@ -2654,7 +3712,10 @@ function Get-OfficeDeliveryInput {
     $out.mrDraftPath = Join-Path $workDir 'mr-draft.md'
     $out.repoPath = $p.RepoPath
     $out.baseBranch = $p.Project.baseBranch
-    $out.worktree = [ordered]@{ path = $build.worktree; branch = $build.branch; baseCommit = $build.baseCommit; head = $build.head }
+    $out.worktree = [ordered]@{
+        path = $build.worktree; branch = $build.branch; baseCommit = $build.baseCommit
+        diffBase = (Get-OfficeBuildDiffBase -Item $s -Config $Config -Head $build.head); head = $build.head
+    }
     $out.waivers = @(if ($s['waivers']) { $s['waivers'] })
     $out.availableLabels = @($Labels)
     $out.a1Line = $script:A1Line
@@ -2937,7 +3998,8 @@ function Set-OfficeWaitStatus {
 # removed, its local branch deleted when a copy exists elsewhere (the same branch on origin, or its tip
 # already contained in origin/<baseBranch>), and office/work/<id>/ deleted. A worktree with uncommitted
 # changes stops the purge for that item (nothing is touched; the item keeps a `purgeWarning` that
-# /huddle shows). Everything is local except `git ls-remote` / `git fetch` (reads). Each outcome is
+# /huddle shows). With a vault configured (SPEC §3.15) the item's page is written there first, and a
+# failed export stops the purge for that item in the same way. Everything is local except `git ls-remote` / `git fetch` (reads). Each outcome is
 # appended to office/purge.log.
 
 function Get-OfficeDeliveredAt([Collections.IDictionary]$Item) {
@@ -2960,6 +4022,30 @@ function Test-OfficeBranchCopied([string]$Repo, [string]$Branch, [string]$BaseBr
     $LASTEXITCODE -eq 0
 }
 
+# Baseline records (SPEC §3.12, T25) older than the retention: <workspaceRoot>\baselines\<name>.json and
+# its logs, scripts and JUnit folder. Skipped while its worktree exists (a baseline is still running).
+function Invoke-OfficeBaselinePurge {
+    param([hashtable]$Config, [int]$Days, [string]$OfficeRoot, [switch]$DryRun, [datetime]$Now)
+    if (-not $Config['workspaceRoot']) { return }
+    $dir = [IO.Path]::Combine((Get-WorkspaceRoot $Config), 'baselines')
+    if (-not (Test-Path -LiteralPath $dir)) { return }
+    foreach ($rec in Get-ChildItem -LiteralPath $dir -Filter '*.json' -File | Sort-Object Name) {
+        $stem = Join-Path $dir $rec.BaseName
+        $age = [int][math]::Floor(($Now - $rec.LastWriteTime).TotalDays)
+        $row = [ordered]@{ id = "baseline/$($rec.BaseName)"; reference = $rec.BaseName; deliveredAt = $null; ageDays = $age; result = $null; reason = $null }
+        if ($age -lt $Days) { $row.result = 'kept'; $row.reason = "baseline written $age day(s) ago; retention is $Days" }
+        elseif (Test-Path -LiteralPath $stem) { $row.result = 'skipped'; $row.reason = 'its worktree exists (a baseline may be running)' }
+        elseif ($DryRun) { $row.result = 'would-purge'; $row.reason = "baseline written $age day(s) ago" }
+        else {
+            Get-ChildItem -LiteralPath $dir -File | Where-Object { $_.Name -like "$($rec.BaseName)-*" -or $_.Name -ceq $rec.Name } | Remove-Item -Force
+            if (Test-Path -LiteralPath "$stem-junit") { Remove-Item -LiteralPath "$stem-junit" -Recurse -Force }
+            $row.result = 'purged'; $row.reason = 'baseline record, logs and JUnit files deleted'
+            Add-OfficePurgeLog $OfficeRoot "baseline $($rec.BaseName) purged after $age day(s)" $Now
+        }
+        $row
+    }
+}
+
 function Invoke-OfficePurge {
     param(
         [Parameter(Mandatory)][string]$OfficeRoot,
@@ -2969,7 +4055,7 @@ function Invoke-OfficePurge {
     )
     # Get-OfficeConfig guarantees retentionDays; a hand-built config (tests) falls back to the SPEC default.
     $days = if ($null -ne $Config['retentionDays']) { [int]$Config['retentionDays'] } else { 30 }
-    $rows = @()
+    $rows = @(Invoke-OfficeBaselinePurge -Config $Config -Days $days -OfficeRoot $OfficeRoot -DryRun:$DryRun -Now $Now)
     $workDir = Join-Path $OfficeRoot 'work'
     if (-not (Test-Path -LiteralPath $workDir)) { return $rows }
     foreach ($dir in Get-ChildItem -LiteralPath $workDir -Directory | Sort-Object Name) {
@@ -2997,6 +4083,17 @@ function Invoke-OfficePurge {
                 $rows += $row
                 continue
             }
+        }
+        try { $null = Export-OfficeWorkItem -OfficeRoot $OfficeRoot -Config $Config -Id $s.id -DryRun:$DryRun }
+        catch {
+            $row.result = 'skipped'
+            $row.reason = "vault export failed: $($_.Exception.Message)"
+            if (-not $DryRun) {
+                $null = Set-StatusField $OfficeRoot $s.id 'purgeWarning' "Purge skipped: $($row.reason)" $Now
+                Add-OfficePurgeLog $OfficeRoot "$($row.reference) ($($s.id)) skipped: $($row.reason)" $Now
+            }
+            $rows += $row
+            continue
         }
         if ($DryRun) { $row.result = 'would-purge'; $row.reason = "delivered $age day(s) ago"; $rows += $row; continue }
 
@@ -3048,18 +4145,19 @@ function Remove-OfficeInboxItem {
     Remove-Item -LiteralPath (Join-Path $OfficeRoot 'inbox' $Name) -Force
 }
 
-Export-ModuleMember -Function Get-OfficeConfig, Get-OfficeWorkItemId, Test-OfficeTransition,
+Export-ModuleMember -Function Request-OfficeAutopilotStop, Invoke-OfficeAutopilotStopRuling, Add-OfficeAutopilotDecision, Get-OfficeA1Line, ConvertFrom-OfficeMrDraft, Set-OfficeWorkItemSource, Request-OfficeManualTestG2, Invoke-OfficeManualTestRuling, Get-OfficeConfig, Get-OfficeReviewBaseline, Get-OfficeVaultPath, Export-OfficeWorkItem, Export-OfficeDelivered, Sync-OfficeVault, Get-OfficeWorkItemId, Test-OfficeTransition,
     Register-OfficeWorkItem, Get-OfficeWorkItem, Set-OfficeWorkItemState, Set-OfficeWorkItemPendingDecision,
-    Add-OfficeThreadEntry, Get-OfficeSummary, Format-OfficeBrief,
+    Add-OfficeThreadEntry, Get-OfficeSummary, Format-OfficeBrief, Get-OfficeWatchdogSummaryPath, Read-OfficeWatchdogSummary, Format-OfficeWatchdogLines,
     Resolve-OfficeProject, Get-OfficeClonePath, Get-OfficeWorktreePath, Get-OfficeBranchName,
     Get-AgentOutcome, ConvertFrom-OfficeWorkItemRef, Initialize-OfficeProjectRepo, Test-OfficeBrief,
     Complete-OfficeIntake, Write-OfficeInboxItem, Get-OfficeUpdateAction, Set-OfficeIssueUpdatedAt,
     New-OfficeDecision, Resolve-OfficeDecision, Get-OfficeInboxItems, Remove-OfficeInboxItem,
     Get-OfficePendingNotifications, Add-OfficeNotificationRecord, New-OfficeWorktree, Update-OfficeReadBase,
-    Test-OfficePlan, Get-OfficeActiveBuilds, Read-OfficeProjectProfile, Save-OfficeProjectProfile, Set-OfficeProjectCommands,
+    Test-OfficePlan, Get-OfficeActiveBuilds, Get-OfficeProjectLane, Get-OfficeLaneLimit, Read-OfficeProjectProfile, Save-OfficeProjectProfile, Set-OfficeProjectCommands,
+    ConvertTo-OfficeTestParts, ConvertTo-OfficeTestIgnore, ConvertTo-OfficePreview, Get-OfficeTestCommandHash, Get-OfficeBaselinePath, Get-OfficeBaselineRecord,
     Request-OfficeG1, Complete-OfficePlan, Invoke-OfficeG1Ruling, Complete-OfficeAnalysisComment,
-    Get-OfficeLoopInput, Complete-OfficeImplement, Complete-OfficeLoopReview, Read-OfficeSecurityFindings,
-    Read-OfficeReviewItems, Test-OfficeDivergence, Invoke-OfficeG2Ruling, Start-OfficeRework, Rename-OfficeBranch,
-    Resolve-OfficeBaseCommit, Get-OfficePlannedPaths, Test-OfficeBaseMove, Set-OfficePlanBase, Compare-OfficeRepoSnapshot,
+    Get-OfficeLoopInput, Get-OfficeHiddenCharacters, Complete-OfficeImplement, Resume-OfficeImplementAcceptingClone, Complete-OfficeLoopReview, Read-OfficeSecurityFindings,
+    Read-OfficeReviewItems, Test-OfficeDivergence, Invoke-OfficeG2Ruling, Start-OfficeRework, Update-OfficeRework, Stop-OfficeRework, Rename-OfficeBranch, Stop-OfficeWorkItem, Test-OfficeNeverBuilt,
+    Resolve-OfficeBaseCommit, Get-OfficeDiffBase, Get-OfficeBuildDiffBase, Get-OfficePlannedPaths, Test-OfficeBaseMove, Set-OfficePlanBase, Compare-OfficeRepoSnapshot,
     Get-OfficeDeliveryInput, Complete-OfficeMrDraft, Complete-OfficeDelivery, Invoke-OfficePurge,
     Set-OfficeMrStatus, Get-OfficeUnmetWaits, Add-OfficeWait, Clear-OfficeWaits, Set-OfficeWaitStatus
